@@ -174,7 +174,7 @@ async function acceptInboundCall(call) {
   }
 }
 
-export const handler = async (event) => {
+const handleEvent = async (event) => {
   initBlobs(event);
   const method = (event.httpMethod ?? 'GET').toUpperCase();
 
@@ -230,4 +230,21 @@ export const handler = async (event) => {
 
   // Always 200 quickly so Meta does not retry unnecessarily.
   return reply(200, { ok: true, handled: results.length, results });
+};
+
+// Modern Netlify function (same URL: /.netlify/functions/whatsapp). This format gets the full
+// Blobs context, including the uncached URL that strong (read-your-own-write) memory reads need;
+// Lambda-style handlers only get the cached URL. The request is adapted to the event shape above.
+export default async (req) => {
+  const url = new URL(req.url);
+  const body = req.method === 'GET' || req.method === 'HEAD' ? '' : Buffer.from(await req.arrayBuffer());
+  const event = {
+    httpMethod: req.method,
+    headers: Object.fromEntries(req.headers), // lower-cased names
+    queryStringParameters: Object.fromEntries(url.searchParams),
+    body: body ? body.toString('base64') : '',
+    isBase64Encoded: Boolean(body),           // raw bytes preserved for the signature check
+  };
+  const res = await handleEvent(event);
+  return new Response(res?.body ?? '', { status: res?.statusCode ?? 200, headers: res?.headers ?? {} });
 };

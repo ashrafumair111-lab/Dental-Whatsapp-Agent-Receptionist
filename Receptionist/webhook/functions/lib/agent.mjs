@@ -92,38 +92,59 @@ const TOOLS = [
   },
 ];
 
+// Each Groq model has its own rate limit (~8k tokens/min on the free tier), so when one is
+// busy the next usually isn't. Order: best quality first.
+const MODELS = [
+  { model: 'openai/gpt-oss-120b' },
+  { model: 'openai/gpt-oss-20b' },
+  { model: 'qwen/qwen3.8-27b', reasoning_effort: 'none' },
+];
+// A model that returned 429 is skipped until its retry-after passes (per warm function instance).
+const coolingUntil = new Map();
+
 async function callGroq(groqApiKey, messages) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${groqApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'openai/gpt-oss-120b',
-        messages,
-        tools: TOOLS,
-        tool_choice: 'auto',
-        temperature: 0.4,
-        max_completion_tokens: 384,
-      }),
-    });
-    if (res.status === 429) {
-      // Groq free tier can clear in seconds — honor retry-after when it's small.
-      const retryAfter = Number(res.headers.get('retry-after') ?? '1.5');
-      if (retryAfter <= 4 && attempt === 0) {
-        await new Promise((r) => setTimeout(r, Math.max(0, retryAfter * 1000) + 200));
-        continue;
+  let lastRetry = 0;
+  for (const opts of MODELS) {
+    if ((coolingUntil.get(opts.model) ?? 0) > Date.now()) continue;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${groqApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...opts,
+          messages,
+          tools: TOOLS,
+          tool_choice: 'auto',
+          temperature: 0.4,
+          max_completion_tokens: 384,
+        }),
+      });
+      if (res.status === 429) {
+        const retryAfter = Number(res.headers.get('retry-after') ?? '2');
+        if (retryAfter <= 3 && attempt === 0) {
+          // Clears in seconds: a short wait beats switching models.
+          await new Promise((r) => setTimeout(r, Math.max(0, retryAfter * 1000) + 200));
+          continue;
+        }
+        coolingUntil.set(opts.model, Date.now() + retryAfter * 1000);
+        lastRetry = retryAfter;
+        console.warn(`Groq ${opts.model} rate limited (retry_after=${retryAfter}); trying next model`);
+        break;
       }
-      throw new Error(`rate_limit_exceeded retry_after=${retryAfter}`);
+      if (res.status >= 500 || res.status === 404 || res.status === 503) {
+        console.warn(`Groq ${opts.model} -> ${res.status}; trying next model`);
+        break;
+      }
+      if (!res.ok) {
+        throw new Error(`Groq ${res.status}: ${await res.text()}`);
+      }
+      return res.json();
     }
-    if (!res.ok) {
-      throw new Error(`Groq ${res.status}: ${await res.text()}`);
-    }
-    return res.json();
   }
-  throw new Error('Groq rate limited after retry');
+  throw new Error(`rate_limit_exceeded on all models retry_after=${lastRetry}`);
 }
 
 export async function runAgent({ waId, text, history, cal }) {
