@@ -5,3 +5,4 @@ superpowers/
 # generated audio samples (local audition only)
 tools/voice_samples/
 __pycache__/
+.env

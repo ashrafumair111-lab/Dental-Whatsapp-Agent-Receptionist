@@ -1,8 +1,9 @@
 """Mike, the dental clinic receptionist (Urdu + English).
 
-The LLM runs the whole conversation and sees the full history, so it never
-asks twice. Code only does the things that must be exact: check the slot,
-read the email back, and book exactly once.
+The LLM runs the conversation. It sees the last MAX_HISTORY_TURNS turns in
+full plus a note of everything older the caller said, so it never asks twice.
+Code (booking.BookingDesk) owns what must be exact: validation, the reviewed
+snapshot, approval ordering, and booking exactly once.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from dotenv import load_dotenv
 from livekit import agents
@@ -21,11 +22,13 @@ from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.llm.tool_context import ToolError
 from livekit.plugins import ai_coustics, deepgram, openai, silero
 
-from cal_tools import TZ, Cal, clean_email, fmt_time, now, say_when, spell_email
+from booking import BookingDesk, BookingRefused
+from cal_tools import Cal, now, spell_email
 
 logger = logging.getLogger("clinic")
 logger.setLevel(logging.INFO)
 load_dotenv(".env.local")
+load_dotenv(".env")  # CUSTOM_LLM_* (self-hosted LLM); doesn't override values already set
 
 COMPANY = os.environ.get("COMPANY_NAME", "Dental Clinic")
 LEGAL = os.environ.get("COMPANY_LEGAL_NAME", COMPANY)
@@ -75,6 +78,37 @@ async def _one_question_only(stream):
             yield item
 
 
+MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", "6") or 6)
+_NOTE_MAX_CHARS = 1200
+
+
+def trim_history(chat_ctx: llm_mod.ChatContext, max_turns: int, facts: str = "") -> llm_mod.ChatContext:
+    """Keep instructions + the last `max_turns` turns; fold older caller lines into one note.
+
+    A turn starts at a user message, so a tool call is never separated from its output. The
+    agent's stored history is untouched; only what this LLM request sees is trimmed.
+    """
+    items = list(chat_ctx.items)
+
+    def is_msg(it, *roles):
+        return getattr(it, "type", "") == "message" and it.role in roles
+
+    user_idx = [i for i, it in enumerate(items) if is_msg(it, "user")]
+    if max_turns <= 0 or len(user_idx) <= max_turns:
+        return chat_ctx  # nothing to drop: the full history is already small
+    cut = user_idx[-max_turns]
+    said = " | ".join(t for t in ((it.text_content or "").strip() for it in items[:cut] if is_msg(it, "user")) if t)
+    if len(said) > _NOTE_MAX_CHARS:
+        said = "..." + said[-_NOTE_MAX_CHARS:]
+    note = f"CALL NOTES (use these; don't ask again). Earlier the caller said (oldest first): {said}"
+    if facts:
+        note += f" {facts}"
+    out = llm_mod.ChatContext([it for it in items[:cut] if is_msg(it, "system", "developer")])
+    out.add_message(role="system", content=note)
+    out.items.extend(items[cut:])
+    return out
+
+
 EN_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
@@ -90,27 +124,33 @@ def week_ahead() -> str:
 
 def instructions() -> str:
     return f"""You are Mike, the friendly receptionist at {COMPANY}, on a live phone call.
-Reply in English only. Keep every reply to 1-2 short sentences and ask only ONE question at a time.
+English only. 1-2 short sentences per reply, ONE question per reply.
 
-BOOKING, in this order:
-1. Find the day and time. Dates: {week_ahead()}. Times are 24-hour in tools (3 PM = 15:00).
-   If the caller only gives one, ask for the other. Use check_availability if they ask what is free.
-2. Ask the name. Then ask the phone number.
-3. Ask the email and tell the caller to say it slowly, letter by letter. If they have none, skip it.
-4. If an email was given, call read_back_email and read EXACTLY what it returns, then wait for yes/no.
-   If no: ask them to say it again, and read it back again.
-5. Call book_appointment, then tell the caller the booked time and ask if they need anything else.
+Booking needs: service, day, time, full name, phone, email (optional).
+- For the booking, the service is whatever treatment the caller names (cleaning, filling, checkup...);
+  don't ask again once named. But never claim the clinic offers a treatment that isn't in the list
+  below; if unsure, say the team will confirm.
+- Use what the caller already said; ask only for what's missing. Never restart.
+- Dates: {week_ahead()}. Tools take YYYY-MM-DD and 24-hour time (4 PM = 16:00), but always SAY
+  dates as a weekday ("tomorrow", "Monday") and times like "4 PM".
+- As soon as the caller names a day, call check_availability (with the time if given) before asking
+  anything else. If the time is free, say so; if not, offer two free times.
+- Don't ask to spell a name unless it sounded garbled or the caller offers to spell it.
+- When the caller gives a phone number, call read_back_phone and read back exactly what it returns,
+  once. Don't repeat it later unless they change it.
+- Ask for email letter by letter, or skip if none; then call read_back_email and read exactly what it returns.
+- "Yes", "correct" or "okay" answers only your last question. On a correction, use the new value and re-confirm only it.
+- If asked something else mid-booking, answer briefly, then continue with the next missing detail.
 
-RULES:
-- Never ask for something the caller already told you. Read the whole conversation before each question — if the answer is already there, use it instead of asking again.
-- Do NOT repeat or confirm the name or the phone number. Just say "Thank you" and move on.
-- Never say "booked" until book_appointment returns BOOKED.
-- Once book_appointment has returned BOOKED (or ALREADY BOOKED), the booking is finished. Never ask for the day, time, name, phone or email again, and never call book_appointment again, unless the caller clearly asks for a NEW appointment.
-- If the caller's last message is only a few letters of an email, they are still spelling it: reply only "Okay, go on." and wait.
-- If a time is not free, offer two nearby free times in one short question.
-- Stay on dental clinic topics. Answer prices, hours and services only from the info below, never invent;
-  if you don't know, say the clinic team will call back.
+When everything is known, call review_booking (again after any change), then summarize service, day and time in one sentence and ask
+whether to book. Never give that summary without calling review_booking first. Only after the caller agrees, call book_appointment once with the same details.
+Say "booked" only when it returns BOOKED; then never ask for details or book again unless they want another.
 
+Tool codes: NOT_AVAILABLE -> offer two other times. AUTH_ERROR, SYSTEM_DOWN, INVALID -> nothing was booked;
+the clinic team will call back. UNCONFIRMED -> say plainly you couldn't confirm the booking went through; the team will call to confirm; never retry.
+MISSING, INVALID_PHONE, EMAIL_NOT_CONFIRMED -> ask only for that detail. Always keep the caller's details.
+
+Answer prices, hours and services only from this info, never invent; else say the team will call back.
 Clinic: {LEGAL}, {ADDRESS}. Phone {PHONE}. Email {EMAIL}.
 Services:
 {SERVICES}
@@ -118,99 +158,73 @@ Today: {now():%A, %Y-%m-%d}. A visit is 30 minutes."""
 
 
 class Assistant(Agent):
-    def __init__(self) -> None:
+    def __init__(self, cal: Cal | None = None) -> None:
         end_call = EndCallTool()
         super().__init__(instructions=instructions(), tools=[*end_call.tools])
-        self.cal = Cal()
-        self._lock = asyncio.Lock()
-        self._pending_email: str | None = None
-        self._booked: tuple | None = None
+        self.cal = cal or Cal()
+        self.desk = BookingDesk(self.cal, fallback_email=_fallback_email)
 
     # ------------------------------- tools -------------------------------- #
     @function_tool
-    async def check_availability(self, ctx: RunContext, date: str) -> str:
-        """List free appointment times for a date (YYYY-MM-DD, clinic time)."""
+    async def check_availability(self, ctx: RunContext, date: str, time: str = "") -> str:
+        """Check free appointment times. date=YYYY-MM-DD (clinic time). time=24h HH:MM if the caller
+        asked for a specific time, else empty to list the free times that day."""
         try:
-            day = datetime.strptime(date.strip(), "%Y-%m-%d").date()
-        except ValueError:
-            raise ToolError("date must be YYYY-MM-DD.")
-        free = [t for t in await self.cal.free_slots(day) if t > now()]
-        if not free:
-            return f"No free times on {date}."
-        shown = ", ".join(fmt_time(t) for t in free[:6])
-        return f"Free on {date}: {shown}" + (f" and {len(free) - 6} more." if len(free) > 6 else ".")
+            async with ctx.with_filler("One moment, let me check the schedule.", delay=1.2):
+                return await self.desk.availability(date, time)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
+
+    @function_tool
+    async def read_back_phone(self, ctx: RunContext, phone: str) -> str:
+        """Call this when the caller gives a phone number (digits as heard). Returns the exact digits to read back."""
+        try:
+            said = self.desk.phone_readback(phone)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
+        return f'Say exactly: "That is {said}. Is that right?"'
 
     @function_tool
     async def read_back_email(self, ctx: RunContext, email: str) -> str:
         """Call this once the caller has said their email. Returns the exact words to read back."""
-        clean = clean_email(email)
-        if not clean:
-            raise ToolError("That doesn't look like a valid email. Ask the caller to say it again letter by letter.")
-        self._pending_email = clean
+        try:
+            clean = self.desk.note_email(email)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
         return f'Say exactly: "Your email is {spell_email(clean)}. Is that correct?" then wait for yes or no.'
 
     @function_tool
-    async def book_appointment(
-        self,
-        ctx: RunContext,
-        date: str,
-        time: str,
-        name: str,
-        phone: str,
-        email: str = "",
+    async def review_booking(
+        self, ctx: RunContext, service: str, date: str, time: str, name: str, phone: str, email: str = ""
     ) -> str:
-        """Book the appointment. date=YYYY-MM-DD, time=24h HH:MM, email only if the caller confirmed it."""
-        async with self._lock:
-            digits = re.sub(r"\D", "", phone or "")
-            if not 7 <= len(digits) <= 15:
-                raise ToolError("The phone number looks incomplete. Ask for it once more.")
+        """Validate the complete details and hold them for the caller's confirmation. Call when service,
+        date (YYYY-MM-DD), time (24h HH:MM), full name and phone are known. email only if read back and
+        confirmed. Call again if any detail changes."""
+        try:
+            async with ctx.with_filler("One moment.", delay=1.2):
+                return await self.desk.review(service, date, time, name, phone, email)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
 
-            email_ok = None
-            if email:
-                email_ok = clean_email(email)
-                if not email_ok or email_ok != self._pending_email:
-                    raise ToolError("Call read_back_email first and get the caller's yes.")
-
-            try:
-                start = datetime.strptime(f"{date.strip()} {time.strip()}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-            except ValueError:
-                raise ToolError("date must be YYYY-MM-DD and time 24-hour HH:MM.")
-
-            # Check "already booked" BEFORE the "time has passed" / availability
-            # checks, so a repeated call right after booking never errors or re-books.
-            if self._booked == (start, digits):
-                return f"ALREADY BOOKED for {say_when(start)}. Don't book again. Just ask if they need anything else."
-
-            if start <= now():
-                raise ToolError("That time has passed. Ask for a later time.")
-
-            free = await self.cal.free_slots(start.date())
-            if start not in free:
-                near = sorted(free, key=lambda t: abs((t - start).total_seconds()))[:2]
-                if not near:
-                    return "NOT_AVAILABLE: no free times that day. Ask for another day."
-                return f"NOT_AVAILABLE. Offer these instead: {', '.join(fmt_time(t) for t in sorted(near))}."
-
-            await self.cal.book(start, name.strip() or "Patient", email_ok or self._fallback_email(digits), digits)
-            self._booked = (start, digits)
-            self._pending_email = None  # booking done: forget the email state
-            logger.info("BOOKED %s %s %s", start, name, digits)
-            return (
-                f"BOOKED for {say_when(start)}. Tell the caller the time, then ask if they need anything else. "
-                "Do not ask for any details again."
-            )
-
-    @staticmethod
-    def _fallback_email(digits: str) -> str:
-        if "@" in EMAIL:
-            local, _, domain = EMAIL.partition("@")
-            return f"{local.split('+')[0]}+{digits}@{domain}"
-        return f"noemail+{digits}@example.com"
+    @function_tool
+    async def book_appointment(
+        self, ctx: RunContext, service: str, date: str, time: str, name: str, phone: str, email: str = ""
+    ) -> str:
+        """Book the reviewed appointment. Call only when the caller's latest reply clearly agrees to book
+        the summary you just gave (e.g. "yes", "go ahead"). If they said anything else (a question, a
+        change, other info), handle that instead and ask again. Pass exactly the reviewed details."""
+        # A booking write must not be cancelled half-way by a barge-in: that would leave its outcome unknown.
+        ctx.disallow_interruptions()
+        try:
+            async with ctx.with_filler("One moment, I'm putting that through.", delay=1.5):
+                return await asyncio.shield(self.desk.book(service, date, time, name, phone, email))
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
 
     async def llm_node(self, chat_ctx, tools, model_settings):
-        # NOTE: no chat_ctx.truncate() here. Cutting the history made the LLM
-        # forget the name/phone/BOOKED result and ask for them again (the loop).
-        # A phone call is short; the full history is small for gpt-oss.
+        # Send only the last MAX_HISTORY_TURNS turns in full (latency), but never lose intake facts:
+        # older caller lines and the code-owned booking state ride along as one short note.
+        chat_ctx = trim_history(chat_ctx, MAX_HISTORY_TURNS, self.desk.facts())
         stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
         if asyncio.iscoroutine(stream):
             stream = await stream
@@ -218,29 +232,67 @@ class Assistant(Agent):
             yield item
 
     # ----------------------------- lifecycle ------------------------------ #
+    def _on_item(self, ev) -> None:
+        if getattr(ev.item, "role", None) == "user":
+            self.desk.note_user_message()
+
     async def on_enter(self) -> None:
+        self.session.on("conversation_item_added", self._on_item)
         self.session.say(f"Hi, this is Mike from {COMPANY}. How may I help you today?")
 
     async def on_exit(self) -> None:
+        self.session.off("conversation_item_added", self._on_item)
         await self.cal.aclose()
 
 
-# --------------------------------- setup ---------------------------------- #
-def _build_llm():
-    def make(name: str) -> openai.LLM:
-        return openai.LLM(
-            model=name,
-            api_key=os.environ.get("GROQ_API_KEY"),
-            base_url=os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
-            reasoning_effort="low",
-            max_completion_tokens=600,  # reasoning tokens count too; too low = silent agent
-        )
+def _fallback_email(digits: str) -> str:
+    """Cal.com needs an attendee email; use a per-phone alias when the caller has none."""
+    if "@" in EMAIL:
+        local, _, domain = EMAIL.partition("@")
+        return f"{local.split('+')[0]}+{digits}@{domain}"
+    return f"noemail+{digits}@example.com"
 
-    return llm_mod.FallbackAdapter(
-        [make(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")),
-         make(os.environ.get("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b"))],
-        attempt_timeout=10.0,
+
+# --------------------------------- setup ---------------------------------- #
+def _groq(name: str) -> openai.LLM:
+    return openai.LLM(
+        model=name,
+        api_key=os.environ.get("GROQ_API_KEY"),
+        base_url=os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+        reasoning_effort="low",
+        # Reasoning tokens count too; too low = silent agent. Measured max 292 on real turns.
+        # Groq counts the requested ceiling toward the 8k tokens/min limit, so 600 wasted budget.
+        max_completion_tokens=400,
     )
+
+
+def _build_llm():
+    """Self-hosted OpenAI-compatible LLM (CUSTOM_LLM_*) when configured, else Groq.
+
+    Groq stays behind the custom LLM as an automatic fallback: a tunnel that restarts or a
+    sleeping Colab must not leave a caller in silence. Set LLM_FALLBACK_MODEL=none to disable it.
+    """
+    custom_url = os.environ.get("CUSTOM_LLM_BASE_URL", "").strip()
+    fallback = os.environ.get("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
+    if custom_url:
+        primary = openai.LLM(
+            model=os.environ.get("CUSTOM_LLM_MODEL", "llama3.2:3b"),
+            api_key=os.environ.get("CUSTOM_LLM_API_KEY", "ollama"),
+            base_url=custom_url,
+            # Small local models handle one tool call per step far more reliably than parallel calls.
+            parallel_tool_calls=False,
+        )
+        chain = [primary]
+        if os.environ.get("GROQ_API_KEY") and fallback.lower() not in ("", "none", "off"):
+            chain.append(_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")))
+        logger.info("LLM: custom %s at %s%s", primary.model, custom_url, " (+Groq fallback)" if len(chain) > 1 else "")
+    else:
+        chain = [_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b"))]
+        if fallback.lower() not in ("", "none", "off"):
+            chain.append(_groq(fallback))
+    if len(chain) == 1:
+        return chain[0]
+    return llm_mod.FallbackAdapter(chain, attempt_timeout=10.0)
 
 
 def _prewarm(proc: JobProcess) -> None:
@@ -254,8 +306,10 @@ def _prewarm(proc: JobProcess) -> None:
 def _turn_handling() -> TurnHandlingOptions:
     kwargs = dict(
         turn_detection="vad",
-        # More patient: wait longer before deciding the caller has finished.
-        endpointing={"mode": "dynamic", "min_delay": 1.0, "max_delay": 4.0},
+        # The EOU timer runs from the end of speech, so the floor is max(VAD silence 0.8s, min_delay).
+        # min_delay 1.0 added 0.2s on top of the VAD's own 0.8s; dynamic mode still learns longer
+        # pauses (email spelling) per caller, capped at 3.0s instead of 4.0s.
+        endpointing={"mode": "dynamic", "min_delay": 0.8, "max_delay": 3.0},
         interruption={
             "enabled": True,
             "mode": "adaptive",
@@ -264,12 +318,14 @@ def _turn_handling() -> TurnHandlingOptions:
             "false_interruption_timeout": 1.5,
         },
     )
-    try:
-        # Don't start replying on partial transcripts (prevents overlapping replies).
-        return TurnHandlingOptions(**kwargs, preemptive_generation={"enabled": False})
-    except Exception:
-        logger.warning("preemptive_generation option not supported; skipping it")
-        return TurnHandlingOptions(**kwargs)
+    # Preemptive generation starts the LLM on the final transcript while the endpointing timer
+    # runs. It never speaks early: an unscheduled reply is discarded if the transcript changes,
+    # and tools (incl. book_appointment) only execute after the reply is scheduled (SDK 1.8).
+    # Preemptive TTS stays off so no audio is synthesized for a reply that may be discarded.
+    return TurnHandlingOptions(
+        **kwargs,
+        preemptive_generation={"enabled": True, "preemptive_tts": False, "max_speech_duration": 10.0},
+    )
 
 
 server = AgentServer(setup_fnc=_prewarm)
@@ -303,6 +359,12 @@ async def my_agent(ctx: agents.JobContext):
     def _item(ev):
         item = ev.item
         logger.info("%s: %s", getattr(item, "role", "?"), getattr(item, "text_content", ""))
+        # Per-turn latency from the SDK's MetricsReport, so real calls can be measured.
+        m = getattr(item, "metrics", None) or {}
+        keys = ("transcription_delay", "end_of_turn_delay", "llm_node_ttft", "tts_node_ttfb", "e2e_latency")
+        parts = {k: round(m[k], 3) for k in keys if isinstance(m.get(k), (int, float))}
+        if parts:
+            logger.info("LATENCY %s %s", getattr(item, "role", "?"), parts)
 
     await session.start(
         room=ctx.room,
