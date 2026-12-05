@@ -68,6 +68,23 @@ export async function getSlots(date, apiKey, username) {
   return data?.data?.[date] ?? [];
 }
 
+/**
+ * Phone as Cal.com wants it: international E.164. Pakistani local numbers
+ * ("0314 2959358", "3142959358", "92314...") become "+923142959358".
+ * Returns '' when it doesn't look like a phone number.
+ */
+export function normalizePhone(raw) {
+  let d = String(raw ?? '').trim();
+  const plus = d.startsWith('+') || d.startsWith('00');
+  d = d.replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (!plus) {
+    if (/^03\d{9}$/.test(d)) d = '92' + d.slice(1);
+    else if (/^3\d{9}$/.test(d)) d = '92' + d;
+  }
+  return d.length >= 10 && d.length <= 15 ? '+' + d : '';
+}
+
 /** Create a booking for the given UTC ISO start and attendee details. */
 export async function createBooking({
   apiKey,
@@ -76,21 +93,33 @@ export async function createBooking({
   attendee,
   notes,
 }) {
+  const phone = normalizePhone(attendee.phone);
   const body = {
     eventTypeSlug: APPOINTMENT_SLUG,
     username,
     start: startIso,
-    attendee: {
-      name: attendee.name,
-      email: attendee.email,
-      timeZone: DEFAULT_TIMEZONE,
-      phoneNumber: attendee.phone,
-    },
+    attendee: { name: attendee.name, email: attendee.email, timeZone: DEFAULT_TIMEZONE },
+    // Keep the phone in metadata too, so the clinic has it even if the attendee field rejects it.
+    metadata: phone ? { phone } : {},
   };
+  if (phone) body.attendee.phoneNumber = phone;
   if (notes) body.bookingFieldsResponses = { notes };
 
-  const data = await calPost('/bookings', body, apiKey, '2026-02-25');
-  return data?.data ?? {};
+  let data;
+  try {
+    data = await calPost('/bookings', body, apiKey, '2026-02-25');
+  } catch (err) {
+    // A 4xx about the phone means nothing was created, so one retry without it is safe.
+    if (!body.attendee.phoneNumber || !/Cal\.com 4\d\d/.test(err.message) || !/phone/i.test(err.message)) throw err;
+    console.warn('Cal.com rejected attendee.phoneNumber; retrying with phone in metadata only');
+    delete body.attendee.phoneNumber;
+    data = await calPost('/bookings', body, apiKey, '2026-02-25');
+  }
+  const booking = Array.isArray(data?.data) ? data.data[0] : data?.data;
+  if (data?.status !== 'success' || !booking?.uid) {
+    throw new Error('Cal.com did not confirm the booking (no uid in reply)');
+  }
+  return booking;
 }
 
 export async function cancelBooking({ apiKey, uid, reason }) {

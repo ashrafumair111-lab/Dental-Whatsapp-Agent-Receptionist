@@ -25,7 +25,7 @@
 
 import crypto from 'node:crypto';
 import { LiveKitAPI, RoomAgentDispatch } from 'livekit-server-sdk';
-import { loadHistory, saveHistory } from './lib/conversation.mjs';
+import { initBlobs, loadHistory, saveHistory } from './lib/conversation.mjs';
 import { runAgent } from './lib/agent.mjs';
 
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN ?? '';
@@ -175,12 +175,7 @@ async function acceptInboundCall(call) {
 }
 
 export const handler = async (event) => {
-  // DEBUG: temporary - show what env the runtime actually injects
-  console.log('DEBUG_ENV', JSON.stringify({
-    siteId: process.env.SITE_ID,
-    blobsTokenPresent: Boolean(process.env.NETLIFY_BLOBS_TOKEN),
-    keys: Object.keys(process.env).filter((k) => /SITE|TOKEN|NETLIFY|BLOB/i.test(k)),
-  }));
+  initBlobs(event);
   const method = (event.httpMethod ?? 'GET').toUpperCase();
 
   // Meta webhook verification handshake.

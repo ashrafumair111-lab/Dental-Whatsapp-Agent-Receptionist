@@ -1,7 +1,7 @@
 // Conversation history for Mike (WhatsApp chatbot), kept in Netlify Blobs.
 // Key: wa:<wa_id>  Value: { history: [...], updatedAt: epoch ms }
 
-import { getStore, getDeployStore } from '@netlify/blobs';
+import { connectLambda, getStore, getDeployStore } from '@netlify/blobs';
 
 // Conversation history, kept in Netlify Blobs.
 // BLOBS_SITE_ID/SITE_ID + NETLIFY_BLOBS_TOKEN come from deploy env (manual CLI
@@ -12,12 +12,30 @@ const SESSION_TTL_MS = 30 * 60 * 1000; // 30 min of silence = fresh conversation
 // latest write yet — history then looks lost right after saveHistory().
 const CONSISTENCY = 'strong';
 
-if (!(process.env.BLOBS_SITE_ID || process.env.SITE_ID) || !process.env.NETLIFY_BLOBS_TOKEN) {
-  console.warn('Blobs not configured (memory off: history resets every turn)');
+let platformBlobs = false;
+
+/**
+ * Call once per request with the Lambda event. Netlify passes a site-scoped Blobs
+ * context in event.blobs; with it no personal token is needed. (A stale
+ * NETLIFY_BLOBS_TOKEN made every read/write fail with 401, so the bot forgot
+ * each message and never finished a booking.)
+ */
+export function initBlobs(event) {
+  try {
+    connectLambda(event);
+    platformBlobs = true;
+  } catch (err) {
+    platformBlobs = false;
+    console.warn('Blobs context not in event; falling back to NETLIFY_BLOBS_TOKEN:', err?.message ?? err);
+  }
 }
 
 function blobsStore() {
-  // 1) Manual-token store (works for reads+writes when the token allows it).
+  // 1) Platform context from the request (preferred: scoped to this site, no token).
+  if (platformBlobs) {
+    return getStore({ name: STORE_NAME, consistency: CONSISTENCY });
+  }
+  // 2) Manual-token store (only if a valid token is configured).
   const siteID = process.env.BLOBS_SITE_ID || process.env.SITE_ID;
   const token = process.env.NETLIFY_BLOBS_TOKEN;
   if (siteID && token) {
@@ -27,13 +45,13 @@ function blobsStore() {
       console.error('getStore(token) failed:', err?.message ?? err);
     }
   }
-  // 2) Platform deploy store.
+  // 3) Platform deploy store.
   try {
     return getDeployStore({ name: STORE_NAME });
   } catch (err) {
     console.error('getDeployStore unavailable:', err?.message ?? err);
   }
-  // 3) Default platform store.
+  // 4) Default platform store.
   return getStore(STORE_NAME);
 }
 
