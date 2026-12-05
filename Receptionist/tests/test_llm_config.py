@@ -47,30 +47,46 @@ def test_trim_never_orphans_tool_output_inside_kept_turns():
     assert ids_call == ids_out
 
 
-def test_custom_llm_selected_with_groq_fallback(monkeypatch):
-    monkeypatch.setenv("CUSTOM_LLM_BASE_URL", "https://example.invalid/v1")
-    monkeypatch.setenv("CUSTOM_LLM_MODEL", "llama3.2:3b")
-    monkeypatch.setenv("CUSTOM_LLM_API_KEY", "ollama")
-    monkeypatch.setenv("GROQ_API_KEY", "x")
-    monkeypatch.delenv("LLM_FALLBACK_MODEL", raising=False)
-    built = agent._build_llm()
-    assert isinstance(built, llm.FallbackAdapter)
-    models = [m.model for m in built._llm_instances]
-    assert models[0] == "llama3.2:3b" and len(models) == 2
+def _env(monkeypatch, **kv):
+    monkeypatch.setenv("LIVEKIT_API_KEY", "lk-test")       # inference.LLM needs creds to construct; no call is made
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "lk-secret")
+    for k in ("CUSTOM_LLM_BASE_URL", "LLM_ORDER", "INFERENCE_LLM_MODEL", "GROQ_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in kv.items():
+        monkeypatch.setenv(k, v)
 
 
-def test_custom_llm_alone_when_fallback_disabled(monkeypatch):
-    monkeypatch.setenv("CUSTOM_LLM_BASE_URL", "https://example.invalid/v1")
-    monkeypatch.setenv("CUSTOM_LLM_MODEL", "llama3.2:3b")
-    monkeypatch.setenv("LLM_FALLBACK_MODEL", "none")
-    built = agent._build_llm()
-    assert not isinstance(built, llm.FallbackAdapter) and built.model == "llama3.2:3b"
+def _models(built):
+    return [m.model for m in built._llm_instances] if isinstance(built, llm.FallbackAdapter) else [built.model]
 
 
-def test_groq_when_no_custom_url(monkeypatch):
-    monkeypatch.setenv("CUSTOM_LLM_BASE_URL", "")
-    monkeypatch.setenv("GROQ_API_KEY", "x")
-    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-120b")
-    monkeypatch.setenv("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b")
-    built = agent._build_llm()
-    assert [m.model for m in built._llm_instances] == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+def test_default_chain_groq_first_then_livekit(monkeypatch):
+    _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b")
+    assert _models(agent._build_llm()) == ["openai/gpt-oss-120b", "google/gemma-4-31b-it"]
+
+
+def test_livekit_first_when_asked(monkeypatch):
+    _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b", LLM_ORDER="inference")
+    assert _models(agent._build_llm()) == ["google/gemma-4-31b-it", "openai/gpt-oss-120b"]
+
+
+def test_custom_llm_first(monkeypatch):
+    _env(monkeypatch, CUSTOM_LLM_BASE_URL="https://example.invalid/v1", CUSTOM_LLM_MODEL="llama3.2:3b",
+         GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b")
+    assert _models(agent._build_llm()) == ["llama3.2:3b", "openai/gpt-oss-120b", "google/gemma-4-31b-it"]
+
+
+def test_inference_disabled_groq_alone(monkeypatch):
+    _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b", INFERENCE_LLM_MODEL="none")
+    assert _models(agent._build_llm()) == ["openai/gpt-oss-120b"]
+
+
+def test_one_question_filter_handles_urdu_question_mark():
+    text, done = agent._cut_after_question("کیا یہ درست ہے؟ اور", 0)
+    assert done and text.endswith("؟")
+
+
+def test_reply_language_detection():
+    assert agent.reply_language("جی ہاں") == "ur"
+    assert agent.reply_language("Sure, tomorrow at four works.") == "en"
+    assert agent.reply_language("OK") is None

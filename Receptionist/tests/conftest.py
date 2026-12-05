@@ -31,7 +31,9 @@ class FakeCal:
 
     def __init__(self, free: list[datetime] | None = None, *, slots_delay: float = 0.0,
                  book_error: CalError | None = None, book_delay: float = 0.0,
-                 found_uid: str | None = None, slots_error: CalError | None = None) -> None:
+                 found_uid: str | None = None, slots_error: CalError | None = None,
+                 existing: dict[str, list[dict]] | None = None, move_error: CalError | None = None,
+                 lookup_error: CalError | None = None) -> None:
         self.free = list(free or [])
         self.slots_delay = slots_delay
         self.slots_error = slots_error
@@ -41,6 +43,11 @@ class FakeCal:
         self.slot_calls = 0
         self.book_calls: list[tuple] = []
         self.closed = False
+        self.existing = existing or {}        # attendee email -> upcoming bookings
+        self.move_error = move_error
+        self.lookup_error = lookup_error
+        self.lookups: list[str] = []
+        self.move_calls: list[tuple] = []
 
     async def free_slots(self, day, fresh: bool = False):
         self.slot_calls += 1
@@ -57,6 +64,18 @@ class FakeCal:
         if self.book_error:
             raise self.book_error
         return f"uid-{len(self.book_calls)}", "accepted"
+
+    async def upcoming(self, email):
+        self.lookups.append(email)
+        if self.lookup_error:
+            raise self.lookup_error
+        return [dict(b) for b in self.existing.get(email, [])]
+
+    async def reschedule(self, uid, new_start, reason=""):
+        self.move_calls.append((uid, new_start))
+        if self.move_error:
+            raise self.move_error
+        return f"moved-{len(self.move_calls)}", "accepted"
 
     async def find_booking(self, start, email):
         return self.found_uid

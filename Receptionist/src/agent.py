@@ -16,11 +16,12 @@ from datetime import timedelta
 
 from dotenv import load_dotenv
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, JobProcess, RunContext, TurnHandlingOptions, function_tool, room_io
+from livekit.agents import (Agent, AgentServer, AgentSession, JobProcess, RunContext, TurnHandlingOptions,
+                            function_tool, inference, room_io)
 from livekit.agents import llm as llm_mod
 from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.llm.tool_context import ToolError
-from livekit.plugins import ai_coustics, deepgram, openai, silero
+from livekit.plugins import ai_coustics, openai, silero
 
 from booking import BookingDesk, BookingRefused
 from cal_tools import Cal, now, spell_email
@@ -39,10 +40,13 @@ SERVICES = "\n".join(f"- {s.strip()}" for s in os.environ.get("COMPANY_SERVICES"
     or "- (No service list configured; be honest about what you don't know.)"
 
 
+_QUESTION = re.compile(r"[?\u061F]")  # "?" and the Urdu question mark "؟"
+
+
 def _cut_after_question(text: str, spoken: int) -> tuple[str, bool]:
-    cut = text.find("?")
-    if cut >= 0:
-        return text[: cut + 1], True
+    m = _QUESTION.search(text)
+    if m:
+        return text[: m.end()], True
     return text, spoken > 300 and bool(re.search(r"[.!\n]", text))
 
 
@@ -123,32 +127,42 @@ def week_ahead() -> str:
 
 
 def instructions() -> str:
-    return f"""You are Mike, the friendly receptionist at {COMPANY}, on a live phone call.
-English only. 1-2 short sentences per reply, ONE question per reply.
+    return f"""You are Mike, the friendly male receptionist at {COMPANY}, on a live phone call.
+LANGUAGE: Speak Urdu by default, in Urdu script, natural Pakistani style (common English words like
+appointment, cleaning, checkup are fine). If the caller speaks English, reply in English; follow the
+caller's language from then on. Caller speech may be transcribed in Hindi (Devanagari) or Roman
+letters; treat it as Urdu. Never write Devanagari or Roman Urdu. Use masculine forms (رہا ہوں، سکتا ہوں).
+1-2 short sentences per reply, ONE question per reply.
 
 Booking needs: service, day, time, full name, phone, email (optional).
-- For the booking, the service is whatever treatment the caller names (cleaning, filling, checkup...);
-  don't ask again once named. But never claim the clinic offers a treatment that isn't in the list
-  below; if unsure, say the team will confirm.
+- The service is whatever treatment the caller names; don't ask again once named. Never claim the
+  clinic offers a treatment that isn't in the list below; if unsure, say the team will confirm.
 - Use what the caller already said; ask only for what's missing. Never restart.
-- Dates: {week_ahead()}. Tools take YYYY-MM-DD and 24-hour time (4 PM = 16:00), but always SAY
-  dates as a weekday ("tomorrow", "Monday") and times like "4 PM".
+- Dates: {week_ahead()}. Tools take YYYY-MM-DD and 24-hour time (4 PM = 16:00), but SAY days as
+  "کل" / "پیر" (or "tomorrow" / "Monday") and times like "شام چار بجے" / "4 PM".
 - As soon as the caller names a day, call check_availability (with the time if given) before asking
   anything else. If the time is free, say so; if not, offer two free times.
-- Don't ask to spell a name unless it sounded garbled or the caller offers to spell it.
-- When the caller gives a phone number, call read_back_phone and read back exactly what it returns,
-  once. Don't repeat it later unless they change it.
-- Ask for email letter by letter, or skip if none; then call read_back_email and read exactly what it returns.
-- "Yes", "correct" or "okay" answers only your last question. On a correction, use the new value and re-confirm only it.
+- Don't ask to spell a name unless it sounded garbled.
+- When the caller gives a phone number, call read_back_phone and read back the digits it returns,
+  once. If they paused mid-number, wait for the rest. Don't repeat it later unless they change it.
+- Email only if the caller has one: get it letter by letter, call read_back_email, read exactly what it returns.
+- "Yes"/"جی"/"ٹھیک ہے" answers only your last question. On a correction, use the new value and re-confirm only it.
 - If asked something else mid-booking, answer briefly, then continue with the next missing detail.
 
-When everything is known, call review_booking (again after any change), then summarize service, day and time in one sentence and ask
-whether to book. Never give that summary without calling review_booking first. Only after the caller agrees, call book_appointment once with the same details.
-Say "booked" only when it returns BOOKED; then never ask for details or book again unless they want another.
+NEW BOOKING: when everything is known, call review_booking (again after any change), then summarize
+service, day and time in one sentence and ask whether to book. Only after the caller agrees, call
+book_appointment once with the same details. Say "booked" only when it returns BOOKED.
 
-Tool codes: NOT_AVAILABLE -> offer two other times. AUTH_ERROR, SYSTEM_DOWN, INVALID -> nothing was booked;
-the clinic team will call back. UNCONFIRMED -> say plainly you couldn't confirm the booking went through; the team will call to confirm; never retry.
-MISSING, INVALID_PHONE, EMAIL_NOT_CONFIRMED -> ask only for that detail. Always keep the caller's details.
+RESCHEDULE (move an existing appointment): ask for the phone number it was booked with (skip if
+known), call find_booking, then get the new day/time, check_availability, call review_reschedule
+with the booking ref (B1...) and ask the caller to confirm. Only after they agree, call
+reschedule_appointment once. Say it's moved only when it returns MOVED. Never create a new booking
+to "move" one. If nothing is found, say the clinic team will call them to help.
+
+Tool codes: NOT_AVAILABLE -> offer two other times. AUTH_ERROR, SYSTEM_DOWN, INVALID -> nothing was
+booked or changed; the clinic team will call back. UNCONFIRMED -> say plainly you couldn't confirm it
+went through; the team will call to confirm; never retry. MISSING, INVALID_PHONE, EMAIL_NOT_CONFIRMED
+-> ask only for that detail. Never read out internal ids. Always keep the caller's details.
 
 Answer prices, hours and services only from this info, never invent; else say the team will call back.
 Clinic: {LEGAL}, {ADDRESS}. Phone {PHONE}. Email {EMAIL}.
@@ -157,12 +171,25 @@ Services:
 Today: {now():%A, %Y-%m-%d}. A visit is 30 minutes."""
 
 
+GREETING = os.environ.get("GREETING") or f"السلام علیکم، میں {COMPANY} سے مائیک بات کر رہا ہوں۔ میں آپ کی کیا مدد کر سکتا ہوں؟"
+_URDU = re.compile(r"[\u0600-\u06FF]")
+_LATIN = re.compile(r"[A-Za-z]")
+
+
+def reply_language(text: str) -> str | None:
+    """'ur' if the reply is in Urdu script, 'en' if it's plain English, None if too little text yet."""
+    if _URDU.search(text):
+        return "ur"
+    return "en" if len(_LATIN.findall(text)) >= 12 else None
+
+
 class Assistant(Agent):
     def __init__(self, cal: Cal | None = None) -> None:
         end_call = EndCallTool()
         super().__init__(instructions=instructions(), tools=[*end_call.tools])
         self.cal = cal or Cal()
         self.desk = BookingDesk(self.cal, fallback_email=_fallback_email)
+        self._tts_lang = "ur"
 
     # ------------------------------- tools -------------------------------- #
     @function_tool
@@ -170,7 +197,7 @@ class Assistant(Agent):
         """Check free appointment times. date=YYYY-MM-DD (clinic time). time=24h HH:MM if the caller
         asked for a specific time, else empty to list the free times that day."""
         try:
-            async with ctx.with_filler("One moment, let me check the schedule.", delay=1.2):
+            async with ctx.with_filler("ایک لمحہ، میں شیڈول دیکھ رہا ہوں۔", delay=1.2):
                 return await self.desk.availability(date, time)
         except BookingRefused as err:
             raise ToolError(str(err)) from err
@@ -182,7 +209,7 @@ class Assistant(Agent):
             said = self.desk.phone_readback(phone)
         except BookingRefused as err:
             raise ToolError(str(err)) from err
-        return f'Say exactly: "That is {said}. Is that right?"'
+        return f'Read back exactly these digits, in the caller\'s language, and ask if it is right: "{said}"'
 
     @function_tool
     async def read_back_email(self, ctx: RunContext, email: str) -> str:
@@ -195,14 +222,16 @@ class Assistant(Agent):
 
     @function_tool
     async def review_booking(
-        self, ctx: RunContext, service: str, date: str, time: str, name: str, phone: str, email: str = ""
+        self, ctx: RunContext, service: str, date: str, time: str, name: str, phone: str, email: str = "",
+        add_another: bool = False,
     ) -> str:
         """Validate the complete details and hold them for the caller's confirmation. Call when service,
         date (YYYY-MM-DD), time (24h HH:MM), full name and phone are known. email only if read back and
-        confirmed. Call again if any detail changes."""
+        confirmed. Call again if any detail changes. add_another=true only if the caller, already booked
+        in this call, clearly wants an additional separate appointment."""
         try:
-            async with ctx.with_filler("One moment.", delay=1.2):
-                return await self.desk.review(service, date, time, name, phone, email)
+            async with ctx.with_filler("ایک لمحہ۔", delay=1.2):
+                return await self.desk.review(service, date, time, name, phone, email, add_another)
         except BookingRefused as err:
             raise ToolError(str(err)) from err
 
@@ -216,8 +245,39 @@ class Assistant(Agent):
         # A booking write must not be cancelled half-way by a barge-in: that would leave its outcome unknown.
         ctx.disallow_interruptions()
         try:
-            async with ctx.with_filler("One moment, I'm putting that through.", delay=1.5):
+            async with ctx.with_filler("ایک لمحہ، میں بک کر رہا ہوں۔", delay=1.5):
                 return await asyncio.shield(self.desk.book(service, date, time, name, phone, email))
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
+
+    @function_tool
+    async def find_booking(self, ctx: RunContext, phone: str, email: str = "") -> str:
+        """Find the caller's upcoming appointments, to reschedule one. phone = the number they booked
+        with. email only if read back and confirmed. Returns refs (B1, B2...) to use below."""
+        try:
+            async with ctx.with_filler("ایک لمحہ، میں آپ کی appointment دیکھ رہا ہوں۔", delay=1.2):
+                return await self.desk.find_bookings(phone, email)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
+
+    @function_tool
+    async def review_reschedule(self, ctx: RunContext, booking: str, date: str, time: str) -> str:
+        """Check the new slot and hold the move for the caller's confirmation. booking = ref from
+        find_booking (e.g. B1); date YYYY-MM-DD; time 24h HH:MM."""
+        try:
+            async with ctx.with_filler("ایک لمحہ۔", delay=1.2):
+                return await self.desk.review_move(booking, date, time)
+        except BookingRefused as err:
+            raise ToolError(str(err)) from err
+
+    @function_tool
+    async def reschedule_appointment(self, ctx: RunContext, booking: str, date: str, time: str) -> str:
+        """Move the reviewed appointment. Call only when the caller's latest reply clearly agrees to the
+        move you just described. Pass exactly the reviewed booking, date and time."""
+        ctx.disallow_interruptions()
+        try:
+            async with ctx.with_filler("ایک لمحہ، میں وقت تبدیل کر رہا ہوں۔", delay=1.5):
+                return await asyncio.shield(self.desk.apply_move(booking, date, time))
         except BookingRefused as err:
             raise ToolError(str(err)) from err
 
@@ -231,6 +291,30 @@ class Assistant(Agent):
         async for item in _one_question_only(stream):
             yield item
 
+    async def tts_node(self, text, model_settings):
+        # One Urdu voice speaks both languages; tell the TTS which language each reply is in so
+        # English replies get English pronunciation. The language rides on every text packet.
+        tts = getattr(self.session, "tts", None)
+        head: list[str] = []
+        lang = None
+        async for chunk in text:
+            head.append(chunk)
+            lang = reply_language("".join(head))
+            if lang:
+                break
+        if lang and tts is not None and hasattr(tts, "update_options") and lang != self._tts_lang:
+            tts.update_options(language=lang)
+            self._tts_lang = lang
+
+        async def replay():
+            for c in head:
+                yield c
+            async for c in text:
+                yield c
+
+        async for frame in Agent.default.tts_node(self, replay(), model_settings):
+            yield frame
+
     # ----------------------------- lifecycle ------------------------------ #
     def _on_item(self, ev) -> None:
         if getattr(ev.item, "role", None) == "user":
@@ -238,7 +322,7 @@ class Assistant(Agent):
 
     async def on_enter(self) -> None:
         self.session.on("conversation_item_added", self._on_item)
-        self.session.say(f"Hi, this is Mike from {COMPANY}. How may I help you today?")
+        self.session.say(GREETING)
 
     async def on_exit(self) -> None:
         self.session.off("conversation_item_added", self._on_item)
@@ -267,32 +351,31 @@ def _groq(name: str) -> openai.LLM:
 
 
 def _build_llm():
-    """Self-hosted OpenAI-compatible LLM (CUSTOM_LLM_*) when configured, else Groq.
+    """LLM chain, cheapest first: [self-hosted CUSTOM_LLM_*] -> Groq LLM_MODEL -> LiveKit Inference.
 
-    Groq stays behind the custom LLM as an automatic fallback: a tunnel that restarts or a
-    sleeping Colab must not leave a caller in silence. Set LLM_FALLBACK_MODEL=none to disable it.
+    Groq is free but rate-limited (its 429s are what made calls go silent); LiveKit Inference is
+    reliable but spends credits. So Groq answers while it can and Inference only takes over when
+    Groq refuses. INFERENCE_LLM_MODEL=none drops Inference; LLM_ORDER=inference puts it first.
     """
+    chain = []
     custom_url = os.environ.get("CUSTOM_LLM_BASE_URL", "").strip()
-    fallback = os.environ.get("LLM_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
     if custom_url:
-        primary = openai.LLM(
+        chain.append(openai.LLM(
             model=os.environ.get("CUSTOM_LLM_MODEL", "llama3.2:3b"),
             api_key=os.environ.get("CUSTOM_LLM_API_KEY", "ollama"),
             base_url=custom_url,
-            # Small local models handle one tool call per step far more reliably than parallel calls.
-            parallel_tool_calls=False,
-        )
-        chain = [primary]
-        if os.environ.get("GROQ_API_KEY") and fallback.lower() not in ("", "none", "off"):
-            chain.append(_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")))
-        logger.info("LLM: custom %s at %s%s", primary.model, custom_url, " (+Groq fallback)" if len(chain) > 1 else "")
-    else:
-        chain = [_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b"))]
-        if fallback.lower() not in ("", "none", "off"):
-            chain.append(_groq(fallback))
+            parallel_tool_calls=False,  # small local models do one tool call per step far more reliably
+        ))
+    groq = [_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b"))] if os.environ.get("GROQ_API_KEY") else []
+    inf_model = os.environ.get("INFERENCE_LLM_MODEL", "google/gemma-4-31b-it").strip()
+    lk = [] if inf_model.lower() in ("", "none", "off") else [inference.LLM(model=inf_model)]
+    chain += (lk + groq) if os.environ.get("LLM_ORDER", "groq").strip().lower() == "inference" else (groq + lk)
+    if not chain:
+        raise RuntimeError("No LLM configured: set GROQ_API_KEY, INFERENCE_LLM_MODEL or CUSTOM_LLM_BASE_URL")
+    logger.info("LLM chain: %s", " -> ".join(m.model for m in chain))
     if len(chain) == 1:
         return chain[0]
-    return llm_mod.FallbackAdapter(chain, attempt_timeout=10.0)
+    return llm_mod.FallbackAdapter(chain, attempt_timeout=8.0)
 
 
 def _prewarm(proc: JobProcess) -> None:
@@ -318,14 +401,30 @@ def _turn_handling() -> TurnHandlingOptions:
             "false_interruption_timeout": 1.5,
         },
     )
-    # Preemptive generation starts the LLM on the final transcript while the endpointing timer
-    # runs. It never speaks early: an unscheduled reply is discarded if the transcript changes,
-    # and tools (incl. book_appointment) only execute after the reply is scheduled (SDK 1.8).
-    # Preemptive TTS stays off so no audio is synthesized for a reply that may be discarded.
+    # Preemptive generation starts an LLM request on every final transcript, and again whenever the
+    # transcript changes: up to 2x the requests. Off by default to save credits and Groq quota.
+    on = os.environ.get("PREEMPTIVE_GENERATION", "off").lower() in ("on", "1", "true")
     return TurnHandlingOptions(
         **kwargs,
-        preemptive_generation={"enabled": True, "preemptive_tts": False, "max_speech_duration": 10.0},
+        preemptive_generation={"enabled": on, "preemptive_tts": False, "max_speech_duration": 10.0},
     )
+
+
+# Danish (Cartesia): native Urdu male voice, the lowest-pitched (~111 Hz) of Cartesia's Urdu male
+# voices; it also speaks English. Measured on 2026-12-05 against Aryan/Imran/Farhan/Junaid/Saqib.
+DEFAULT_VOICE = "66d882f5-3076-4b4c-a30f-e1db8b01ed6b"
+
+
+def _build_stt():
+    # nova-3 "multi": English transcribed exactly (digits too); Urdu comes back in Hindi script,
+    # which the LLM reads as Urdu. nova-3 "ur" garbled English speech in testing.
+    return inference.STT(model=os.environ.get("STT_INFERENCE_MODEL", "deepgram/nova-3"),
+                         language=os.environ.get("STT_INFERENCE_LANGUAGE", "multi"))
+
+
+def _build_tts():
+    return inference.TTS(model=os.environ.get("TTS_INFERENCE_MODEL", "cartesia/sonic-3.6"),
+                         voice=os.environ.get("TTS_VOICE", DEFAULT_VOICE), language="ur")
 
 
 server = AgentServer(setup_fnc=_prewarm)
@@ -339,12 +438,10 @@ async def my_agent(ctx: agents.JobContext):
             model=ai_coustics.EnhancerModel.QUAIL_VF_S
         )
 
-    tts_instance = deepgram.TTS(model=os.environ.get("TTS_EN_MODEL", "aura-2-arcas-en"))
-
     session = AgentSession(
-        stt=deepgram.STT(model=os.environ.get("STT_MODEL", "nova-3").split("/")[-1], language="en"),
+        stt=_build_stt(),
         llm=_build_llm(),
-        tts=tts_instance,
+        tts=_build_tts(),
         vad=ctx.proc.userdata["vad"],
         turn_handling=_turn_handling(),
     )

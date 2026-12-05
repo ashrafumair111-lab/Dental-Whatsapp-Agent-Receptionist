@@ -74,7 +74,7 @@ async def test_approval_needs_later_caller_message(day):
     assert cal.book_calls == []
     desk.note_user_message()  # "yes"
     out = await desk.book(**details(day))
-    assert out.startswith("BOOKED") and "uid-1" in out
+    assert out.startswith("BOOKED") and "uid-1" not in out  # internal ids are never spoken
     assert desk.booking_uid == "uid-1"
 
 
@@ -253,8 +253,11 @@ async def test_review_after_booking_flags_existing_booking(day):
     await desk.book(**details(day))
     desk.note_user_message()  # "actually make it 5"
     out = await desk.review(**details(day, time="17:00"))
-    assert out.startswith("EXISTING_BOOKING") and "MOVE" in out and "uid-1" in out
-    assert len(cal.book_calls) == 1
+    assert out.startswith("EXISTING_BOOKING") and "review_reschedule" in out and "booking=B1" in out
+    assert len(cal.book_calls) == 1 and desk.status == "booked" and desk.draft is None
+    # a genuinely additional visit is still possible, but only when asked for explicitly
+    out = await desk.review(**details(day, time="17:00"), add_another=True)
+    assert out.startswith("READY_TO_CONFIRM")
 
 
 def test_parse_start_accepts_seconds():

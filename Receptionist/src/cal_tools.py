@@ -285,6 +285,66 @@ class Cal:
         self.forget_slots(start.date())
         return self._uid_from(reply)
 
+    async def upcoming(self, email: str) -> list[dict]:
+        """Read-only: the attendee's upcoming bookings as [{uid, start, service}], soonest first."""
+        params = {"attendeeEmail": email, "status": "upcoming", "sortStart": "asc", "limit": 10}
+        try:
+            r = await self.http.get(API + "/bookings", params=params, headers=self._headers(LIST_VERSION),
+                                    timeout=READ_TIMEOUT)
+        except httpx.HTTPError as err:
+            raise CalError("unavailable", type(err).__name__) from err
+        if r.status_code in (401, 403):
+            raise CalError("auth", _error_text(r))
+        if r.status_code >= 400:
+            logger.warning("Cal.com GET /bookings -> %s %s", r.status_code, _error_text(r))
+            raise CalError("unavailable" if r.status_code >= 500 else "invalid", _error_text(r))
+        out = []
+        for b in r.json().get("data") or []:
+            if not isinstance(b, dict) or b.get("status") in ("cancelled", "rejected"):
+                continue
+            try:
+                start = datetime.fromisoformat(str(b["start"]).replace("Z", "+00:00")).astimezone(TZ)
+            except (KeyError, ValueError):
+                continue
+            uid = b.get("uid")
+            if isinstance(uid, str) and uid:
+                meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
+                out.append({"uid": uid, "start": start.replace(second=0, microsecond=0),
+                            "service": str(meta.get("service") or "")})
+        out.sort(key=lambda x: x["start"])
+        return out
+
+    async def reschedule(self, uid: str, new_start: datetime, reason: str = "") -> tuple[str, str]:
+        """Move a booking. One POST, never retried. Returns (new_uid, status); the old uid is retired."""
+        body = {"start": to_utc_z(new_start)}
+        if reason:
+            body["reschedulingReason"] = reason[:200]
+        try:
+            r = await self.http.post(f"{API}/bookings/{uid}/reschedule", json=body,
+                                     headers=self._headers(BOOKINGS_VERSION), timeout=WRITE_TIMEOUT)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as err:
+            raise CalError("unavailable", type(err).__name__) from err
+        except httpx.HTTPError as err:
+            raise CalError("unconfirmed", type(err).__name__) from err
+        if r.status_code in (401, 403):
+            raise CalError("auth", _error_text(r))
+        if r.status_code == 429:
+            raise CalError("unavailable", "rate limited")
+        if r.status_code >= 500:
+            raise CalError("unconfirmed", f"HTTP {r.status_code}")
+        if r.status_code >= 400:
+            text = _error_text(r)
+            logger.warning("Cal.com POST /bookings/%s/reschedule -> %s %s", uid, r.status_code, text)
+            if r.status_code == 409 or _SLOT_WORDS.search(text):
+                raise CalError("slot_unavailable", text)
+            raise CalError("invalid", text)
+        try:
+            reply = r.json()
+        except ValueError as err:
+            raise CalError("unconfirmed", "non-JSON success reply") from err
+        self.forget_slots(new_start.date())
+        return self._uid_from(reply)
+
     async def find_booking(self, start: datetime, email: str) -> str | None:
         """Read-only check after an unconfirmed write: does a booking at `start` for `email` exist?"""
         params = {

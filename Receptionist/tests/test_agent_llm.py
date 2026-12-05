@@ -224,6 +224,6 @@ async def test_change_after_booking_does_not_double_book():
         r = await session.run(user_input="Actually, can we make it 5 PM instead?")
         assert len(cal.book_calls) == 1
         await r.expect[-1].is_message(role="assistant").judge(
-            llm, intent="Does not claim the appointment was moved or that a new one was booked. Explains it can't "
-                        "reschedule on this call and the clinic team will help, or asks whether they want an "
-                        "additional appointment.")
+            llm, intent="Does not claim the appointment was already moved or that a new one was booked. Asks the "
+                        "caller to confirm moving it to 5 PM (or asks whether they want an additional appointment).")
+        assert not cal.move_calls, "a move needs the caller's yes first"

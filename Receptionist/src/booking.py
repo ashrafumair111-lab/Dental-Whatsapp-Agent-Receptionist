@@ -5,7 +5,9 @@ The LLM interprets the caller; this class owns what must be exact:
   - the reviewed snapshot the caller is asked to confirm
   - approval ordering: booking needs a *later* caller message than the review
   - exactly-once writes: no duplicate bookings from repeated "yes" or retries
-  - honest outcomes: BOOKED only with a uid from Cal.com
+  - honest outcomes: BOOKED / MOVED only with a uid from Cal.com
+  - rescheduling: the caller's bookings are found read-only, referred to by short refs (B1, B2),
+    and moved with the same review -> later "yes" -> exactly-once rule as a new booking
 """
 
 from __future__ import annotations
@@ -43,6 +45,22 @@ class Draft:
         )
 
 
+@dataclass
+class Known:
+    """An existing booking this call may move. `email` is the attendee email it was found under."""
+    uid: str
+    start: datetime
+    service: str
+    email: str
+
+
+@dataclass(frozen=True)
+class Move:
+    ref: str
+    uid: str
+    new_start: datetime
+
+
 def parse_start(date: str, time: str) -> datetime:
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):  # some models send HH:MM:SS
         try:
@@ -68,6 +86,11 @@ class BookingDesk:
         self.booked: Draft | None = None
         self.booking_uid: str | None = None
 
+        self.known: dict[str, Known] = {}   # ref -> booking the caller may move
+        self.move: Move | None = None       # reviewed move awaiting the caller's yes
+        self.move_turn: int | None = None
+        self.move_unconfirmed = False
+
     # ------------------------------ events ------------------------------- #
     def note_user_message(self) -> None:
         self.user_turns += 1
@@ -77,7 +100,7 @@ class BookingDesk:
         parts = []
         if self.status == "booked" and self.booked:
             b = self.booked
-            parts.append(f"BOOKED: {b.service}, {say_when(b.start)} for {b.name}, {b.phone} (ref {self.booking_uid}).")
+            parts.append(f"BOOKED: {b.service}, {say_when(b.start)} for {b.name}, {b.phone}.")
         if self.status == "reviewed" and self.draft:
             d = self.draft
             parts.append(f"Awaiting caller's yes: {d.service}, {say_when(d.start)} for {d.name}, {d.phone}.")
@@ -85,6 +108,13 @@ class BookingDesk:
             parts.append("Booking UNCONFIRMED; never retry.")
         if self.confirmed_email:
             parts.append(f"Confirmed email: {self.confirmed_email}.")
+        if self.known:
+            parts.append("Caller's bookings: " + "; ".join(
+                f"{r} = {say_when(k.start)}" for r, k in self.known.items()) + ".")
+        if self.move:
+            parts.append(f"Awaiting caller's yes to move {self.move.ref} to {say_when(self.move.new_start)}.")
+        if self.move_unconfirmed:
+            parts.append("Reschedule UNCONFIRMED; never retry.")
         return " ".join(parts)
 
     # ------------------------------ helpers ------------------------------ #
@@ -145,46 +175,49 @@ class BookingDesk:
         return Draft(service.strip(), start, " ".join(name.split()), e164, mail)
 
     # ------------------------------ review ------------------------------- #
-    async def review(self, service: str, date: str, time: str, name: str, phone: str, email: str = "") -> str:
+    async def review(self, service: str, date: str, time: str, name: str, phone: str, email: str = "",
+                     add_another: bool = False) -> str:
         async with self._lock:
             if self.status == "unconfirmed":
                 raise BookingRefused(_failure_text("unconfirmed"))
             d = self._make_draft(service, date, time, name, phone, email)
-            if self.status == "booked" and self.booked and self.booked.same_as(d):
-                return f"ALREADY_BOOKED for {say_when(d.start)} (ref {self.booking_uid}). Don't book again."
+            if self.booked and self.booked.same_as(d) and self.status in ("booked", "reviewed"):
+                return f"ALREADY_BOOKED for {say_when(d.start)}. Don't book again."
+            if self.booked and not add_another:
+                # A second booking in the same call is either a reschedule or a genuinely additional
+                # visit. The model decides which; code states the fact and offers both paths.
+                ref = self._ref_for(self.booking_uid or "")
+                return (
+                    f"EXISTING_BOOKING: this caller is already booked for {self.booked.service}, "
+                    f"{say_when(self.booked.start)} ({ref}). If they want to MOVE it, call review_reschedule "
+                    f"with booking={ref} and the new date/time. Only if they clearly want an ADDITIONAL "
+                    "separate appointment, call review_booking again with add_another=true."
+                )
             if self.readback_turn is not None and self.readback_turn == self.user_turns:
                 # A read-back question is pending in this same reply; only one question gets spoken, so a
                 # summary now would go unheard and the caller's "yes" would answer the read-back instead.
                 raise BookingRefused("WAIT_FOR_REPLY: you just read back a detail. Ask only that and wait; "
                                      "call review_booking after the caller answers.")
-            if d.start <= self._clock():
-                raise BookingRefused("INVALID: that time has passed. Ask for a later time.")
-            free = await self._slots(d.start.date())
-            if d.start not in free:
-                near = sorted(sorted(free, key=lambda t: abs((t - d.start).total_seconds()))[:2])
-                if not near:
-                    raise BookingRefused(f"NOT_AVAILABLE: no free times on {d.start:%Y-%m-%d}. Ask for another day.")
-                raise BookingRefused(f"NOT_AVAILABLE. Offer these instead: {', '.join(fmt_time(t) for t in near)}.")
-            existing = self.booked if self.status == "booked" else None
+            await self._check_free(d.start)
             self.draft = d
             self.review_turn = self.user_turns
             self.status = "reviewed"
-            ready = (
+            return (
                 f"READY_TO_CONFIRM: {d.service}, {say_when(d.start)}. "
                 "Summarize service, day and time in one short sentence and ask if you should book it "
                 "(don't say it's booked yet). Don't reread name, phone or email. "
                 "Book only after the caller agrees in their reply."
             )
-            if existing is not None:
-                # A second booking in the same call is either a reschedule (which this agent can't do)
-                # or a genuinely additional visit. The model decides which; code states the fact.
-                return (
-                    f"EXISTING_BOOKING: this caller is already booked for {existing.service}, "
-                    f"{say_when(existing.start)} (ref {self.booking_uid}). If they want to MOVE that "
-                    "appointment, don't book: say you can't reschedule on this call and the clinic team "
-                    "will call them to move it. Only if they want an ADDITIONAL separate appointment: " + ready
-                )
-            return ready
+
+    async def _check_free(self, start: datetime) -> None:
+        if start <= self._clock():
+            raise BookingRefused("INVALID: that time has passed. Ask for a later time.")
+        free = await self._slots(start.date())
+        if start not in free:
+            near = sorted(sorted(free, key=lambda t: abs((t - start).total_seconds()))[:2])
+            if not near:
+                raise BookingRefused(f"NOT_AVAILABLE: no free times on {start:%Y-%m-%d}. Ask for another day.")
+            raise BookingRefused(f"NOT_AVAILABLE. Offer these instead: {', '.join(fmt_time(t) for t in near)}.")
 
     # ------------------------------ commit ------------------------------- #
     async def book(self, service: str, date: str, time: str, name: str, phone: str, email: str = "") -> str:
@@ -192,8 +225,8 @@ class BookingDesk:
             if self.status == "unconfirmed":
                 raise BookingRefused(_failure_text("unconfirmed"))
             d = self._make_draft(service, date, time, name, phone, email)
-            if self.status == "booked" and self.booked and self.booked.same_as(d):
-                return f"ALREADY_BOOKED for {say_when(d.start)} (ref {self.booking_uid}). Don't book again."
+            if self.booked and self.booked.same_as(d):
+                return f"ALREADY_BOOKED for {say_when(d.start)}. Don't book again."
             if self.status != "reviewed" or self.draft is None:
                 raise BookingRefused("NOT_REVIEWED: call review_booking first, then ask the caller to confirm.")
             if not self.draft.same_as(d):
@@ -236,26 +269,164 @@ class BookingDesk:
         self.booked = d
         self.booking_uid = uid
         self.draft = None
+        self._remember(uid, d.start, d.service, d.email or self._fallback_email(d.phone.lstrip("+")))
         logger.info("BOOKED uid=%s %s status=%s", uid, d.start.isoformat(), cal_status)
         pending = " It is awaiting the clinic's approval; say so." if cal_status in ("pending", "awaiting_host") else ""
         return (
-            f"BOOKED: {d.service}, {say_when(d.start)} (ref {uid}).{pending} "
+            f"BOOKED: {d.service}, {say_when(d.start)}.{pending} "
             "Tell the caller, then ask if they need anything else. Don't ask for any details again."
         )
 
 
-def _failure_text(kind: str) -> str:
-    return {
-        "auth": "AUTH_ERROR: the booking system rejected our credentials. Nothing was booked. "
-                "Tell the caller the clinic team will call them back to book; keep their details.",
-        "unavailable": "SYSTEM_DOWN: the booking system didn't respond. Nothing was booked. "
-                       "Tell the caller the clinic team will call them back; keep their details.",
-        "slot_unavailable": "NOT_AVAILABLE: that time was just taken. Nothing was booked. "
-                            "Call check_availability for that day and offer two other times.",
-        "invalid": "INVALID: the booking system rejected the details. Nothing was booked. "
-                   "Tell the caller the clinic team will call them back to finish the booking.",
-        "invalid_phone": "INVALID_PHONE: the booking system rejected the phone number. Ask for it once more.",
-        "unconfirmed": "UNCONFIRMED: the booking system didn't confirm whether the booking went through. "
-                       "Do NOT try to book again. Tell the caller plainly you couldn't confirm the booking and the clinic "
-                       "team will call to confirm. Don't say it was booked or submitted.",
-    }.get(kind, "SYSTEM_DOWN: booking failed. Nothing was booked. The clinic team will call back.")
+    # ---------------------------- reschedule ----------------------------- #
+    def _ref_for(self, uid: str) -> str:
+        for ref, k in self.known.items():
+            if k.uid == uid:
+                return ref
+        return ""
+
+    def _remember(self, uid: str, start: datetime, service: str, email: str) -> str:
+        ref = self._ref_for(uid) or f"B{len(self.known) + 1}"
+        self.known[ref] = Known(uid, start, service, email)
+        return ref
+
+    async def find_bookings(self, phone: str, email: str = "") -> str:
+        """Read-only lookup of the caller's upcoming bookings by phone (and confirmed email)."""
+        e164 = normalize_phone(phone)
+        if not e164:
+            raise BookingRefused("INVALID_PHONE: that phone number isn't valid. Ask for it once more.")
+        emails = [self._fallback_email(e164.lstrip("+"))]
+        if (email or "").strip():
+            mail = clean_email(email)
+            if not mail or mail != self.confirmed_email:
+                raise BookingRefused("EMAIL_NOT_CONFIRMED: call read_back_email and get the caller's yes first.")
+            emails.insert(0, mail)
+        lookup = getattr(self.cal, "upcoming", None)
+        found = 0
+        for mail in emails:
+            if lookup is None:
+                break
+            try:
+                rows = await lookup(mail)
+            except CalError as err:
+                raise BookingRefused(_failure_text(err.kind, "lookup")) from err
+            for row in rows:
+                if row["start"] > self._clock():
+                    self._remember(row["uid"], row["start"], row.get("service", ""), mail)
+                    found += 1
+        upcoming = {r: k for r, k in self.known.items() if k.start > self._clock()}
+        if not upcoming:
+            return ("NONE_FOUND: no upcoming appointment under that number. If they booked with an email, "
+                    "ask for it (read_back_email, then find_booking again); otherwise say the clinic team "
+                    "will call them to help.")
+        listed = "; ".join(f"{r} = {k.service + ', ' if k.service else ''}{say_when(k.start)}"
+                           for r, k in upcoming.items())
+        many = " Ask which one to move." if len(upcoming) > 1 else ""
+        return f"FOUND: {listed}.{many} Then ask for the new day and time if not given yet."
+
+    def _known(self, ref: str) -> tuple[str, Known]:
+        key = (ref or "").strip().upper()
+        if key not in self.known:
+            raise BookingRefused("UNKNOWN_BOOKING: call find_booking first and use its ref (B1, B2...).")
+        return key, self.known[key]
+
+    async def review_move(self, ref: str, date: str, time: str) -> str:
+        async with self._lock:
+            if self.move_unconfirmed:
+                raise BookingRefused(_failure_text("unconfirmed", "move"))
+            key, k = self._known(ref)
+            new_start = parse_start(date, time)
+            if new_start == k.start:
+                return f"SAME_TIME: {key} is already at {say_when(k.start)}. Nothing to change."
+            if self.readback_turn is not None and self.readback_turn == self.user_turns:
+                raise BookingRefused("WAIT_FOR_REPLY: you just read back a detail. Ask only that and wait.")
+            await self._check_free(new_start)
+            self.move = Move(key, k.uid, new_start)
+            self.move_turn = self.user_turns
+            return (
+                f"READY_TO_MOVE: {key} from {say_when(k.start)} to {say_when(new_start)}. Ask in one short "
+                "sentence if you should move it (don't say it's moved yet). Move only after the caller agrees."
+            )
+
+    async def apply_move(self, ref: str, date: str, time: str) -> str:
+        async with self._lock:
+            if self.move_unconfirmed:
+                raise BookingRefused(_failure_text("unconfirmed", "move"))
+            key, k = self._known(ref)
+            new_start = parse_start(date, time)
+            if k.start == new_start and self.move is None:
+                return f"ALREADY_MOVED: {key} is at {say_when(new_start)}. Don't move it again."
+            m = self.move
+            if m is None or m.ref != key:
+                raise BookingRefused("NOT_REVIEWED: call review_reschedule first, then ask the caller to confirm.")
+            if m.new_start != new_start or m.uid != k.uid:
+                raise BookingRefused("CHANGED: that differs from what the caller confirmed. Call review_reschedule "
+                                     "with the current details and ask again.")
+            if self.move_turn is None or self.user_turns <= self.move_turn:
+                raise BookingRefused("WAIT_FOR_REPLY: the caller hasn't answered yet. Ask and wait.")
+            old_start = k.start
+            try:
+                new_uid, cal_status = await self.cal.reschedule(k.uid, new_start, "Rescheduled by phone")
+            except CalError as err:
+                if err.kind == "unconfirmed":
+                    new_uid = await self._verify(new_start, k.email)
+                    if new_uid:
+                        return self._mark_moved(key, k, new_uid, new_start, old_start, "accepted")
+                    self.move_unconfirmed = True
+                    self.move = None
+                    logger.error("RESCHEDULE UNCONFIRMED %s -> %s: %s", k.uid, new_start, err.detail)
+                    raise BookingRefused(_failure_text("unconfirmed", "move")) from err
+                logger.warning("RESCHEDULE FAILED (%s) %s -> %s: %s", err.kind, k.uid, new_start, err.detail)
+                self.move = None
+                raise BookingRefused(_failure_text(err.kind, "move")) from err
+            return self._mark_moved(key, k, new_uid, new_start, old_start, cal_status)
+
+    def _mark_moved(self, key: str, k: Known, new_uid: str, new_start: datetime, old_start: datetime,
+                    cal_status: str) -> str:
+        if self.booking_uid == k.uid and self.booked is not None:
+            self.booking_uid = new_uid
+            self.booked = Draft(self.booked.service, new_start, self.booked.name, self.booked.phone, self.booked.email)
+        self.known[key] = Known(new_uid, new_start, k.service, k.email)
+        self.move = None
+        logger.info("RESCHEDULED %s -> uid=%s %s status=%s", k.uid, new_uid, new_start.isoformat(), cal_status)
+        pending = " It is awaiting the clinic's approval; say so." if cal_status in ("pending", "awaiting_host") else ""
+        return (f"MOVED: {key} from {say_when(old_start)} to {say_when(new_start)}.{pending} Tell the caller, "
+                "then ask if they need anything else.")
+
+
+def _failure_text(kind: str, action: str = "book") -> str:
+    if action == "move":
+        return {
+            "auth": "AUTH_ERROR: the booking system rejected our credentials. Nothing was changed; the original "
+                    "appointment stands. The clinic team will call to move it.",
+            "unavailable": "SYSTEM_DOWN: the booking system didn't respond. Nothing was changed; the original "
+                           "appointment stands. The clinic team will call to move it.",
+            "slot_unavailable": "NOT_AVAILABLE: that time was just taken. Nothing was changed. Call "
+                                "check_availability and offer two other times.",
+            "invalid": "INVALID: the booking system wouldn't move this appointment. Nothing was changed; the "
+                       "original appointment stands. The clinic team will call to help.",
+            "unconfirmed": "UNCONFIRMED: the booking system didn't confirm whether the appointment was moved. Do NOT "
+                           "try again. Tell the caller plainly you couldn't confirm the change and the clinic team "
+                           "will call to confirm. Don't say it was moved.",
+        }.get(kind, "SYSTEM_DOWN: nothing was changed. The clinic team will call back.")
+    if action == "lookup":
+        return {
+            "auth": "AUTH_ERROR: couldn't look up bookings. The clinic team will call back to help.",
+        }.get(kind, "SYSTEM_DOWN: couldn't look up bookings right now. The clinic team will call back to help.")
+    return _BOOK_FAILURES.get(kind, "SYSTEM_DOWN: booking failed. Nothing was booked. The clinic team will call back.")
+
+
+_BOOK_FAILURES = {
+    "auth": "AUTH_ERROR: the booking system rejected our credentials. Nothing was booked. "
+            "Tell the caller the clinic team will call them back to book; keep their details.",
+    "unavailable": "SYSTEM_DOWN: the booking system didn't respond. Nothing was booked. "
+                   "Tell the caller the clinic team will call them back; keep their details.",
+    "slot_unavailable": "NOT_AVAILABLE: that time was just taken. Nothing was booked. "
+                        "Call check_availability for that day and offer two other times.",
+    "invalid": "INVALID: the booking system rejected the details. Nothing was booked. "
+               "Tell the caller the clinic team will call them back to finish the booking.",
+    "invalid_phone": "INVALID_PHONE: the booking system rejected the phone number. Ask for it once more.",
+    "unconfirmed": "UNCONFIRMED: the booking system didn't confirm whether the booking went through. "
+                   "Do NOT try to book again. Tell the caller plainly you couldn't confirm the booking and the clinic "
+                   "team will call to confirm. Don't say it was booked or submitted.",
+}

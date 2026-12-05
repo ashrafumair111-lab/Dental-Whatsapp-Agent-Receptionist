@@ -218,3 +218,42 @@ async def test_find_booking_matches_start():
 def test_say_phone(e164, want):
     from cal_tools import say_phone
     assert say_phone(e164) == want
+
+
+# reschedule: one POST to /bookings/{uid}/reschedule with the UTC start; never retried
+async def test_reschedule_posts_once_and_returns_new_uid():
+    d = future_day(2)
+    cal, seen = cal_with(lambda r: httpx.Response(200, json={"status": "success",
+                                                             "data": {"uid": "new-1", "status": "accepted"}}))
+    uid, status = await cal.reschedule("old-1", slot(d, "17:00"), "Rescheduled by phone")
+    req = posts(seen)[0]
+    assert req.url.path == "/v2/bookings/old-1/reschedule" and req.headers["cal-api-version"] == "2026-02-25"
+    assert json.loads(req.content)["start"] == to_utc_z(slot(d, "17:00")) and (uid, status) == ("new-1", "accepted")
+
+
+@pytest.mark.parametrize("code,kind", [(500, "unconfirmed"), (400, "invalid"), (409, "slot_unavailable"),
+                                       (401, "auth")])
+async def test_reschedule_errors_classified_not_retried(code, kind):
+    cal, seen = cal_with(lambda r: httpx.Response(code, json={"error": {"message": "nope"}}))
+    with pytest.raises(CalError) as err:
+        await cal.reschedule("old-1", slot(future_day(2), "17:00"))
+    assert err.value.kind == kind and len(posts(seen)) == 1
+
+
+async def test_reschedule_timeout_unconfirmed():
+    def boom(r):
+        raise httpx.ReadTimeout("slow")
+    cal, seen = cal_with(boom)
+    with pytest.raises(CalError) as err:
+        await cal.reschedule("old-1", slot(future_day(2), "17:00"))
+    assert err.value.kind == "unconfirmed" and len(seen) == 1
+
+
+async def test_upcoming_parses_and_skips_cancelled():
+    d = future_day(3)
+    rows = [{"uid": "a", "start": to_utc_z(slot(d, "16:00")), "status": "accepted", "metadata": {"service": "Cleaning"}},
+            {"uid": "b", "start": to_utc_z(slot(d, "11:00")), "status": "cancelled"}]
+    cal, seen = cal_with(lambda r: httpx.Response(200, json={"status": "success", "data": rows}))
+    out = await cal.upcoming("x@example.com")
+    assert seen[0].method == "GET" and seen[0].url.params["status"] == "upcoming"
+    assert out == [{"uid": "a", "start": slot(d, "16:00"), "service": "Cleaning"}]
