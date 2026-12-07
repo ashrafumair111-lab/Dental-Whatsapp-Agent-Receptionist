@@ -60,20 +60,20 @@ def _models(built):
     return [m.model for m in built._llm_instances] if isinstance(built, llm.FallbackAdapter) else [built.model]
 
 
-def test_default_chain_groq_first_then_livekit(monkeypatch):
+def test_default_chain_livekit_first_groq_backup(monkeypatch):
     _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b")
-    assert _models(agent._build_llm()) == ["openai/gpt-oss-120b", "google/gemma-4-31b-it"]
-
-
-def test_livekit_first_when_asked(monkeypatch):
-    _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b", LLM_ORDER="inference")
     assert _models(agent._build_llm()) == ["google/gemma-4-31b-it", "openai/gpt-oss-120b"]
+
+
+def test_groq_first_when_asked(monkeypatch):
+    _env(monkeypatch, GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b", LLM_ORDER="groq")
+    assert _models(agent._build_llm()) == ["openai/gpt-oss-120b", "google/gemma-4-31b-it"]
 
 
 def test_custom_llm_first(monkeypatch):
     _env(monkeypatch, CUSTOM_LLM_BASE_URL="https://example.invalid/v1", CUSTOM_LLM_MODEL="llama3.2:3b",
          GROQ_API_KEY="x", LLM_MODEL="openai/gpt-oss-120b")
-    assert _models(agent._build_llm()) == ["llama3.2:3b", "openai/gpt-oss-120b", "google/gemma-4-31b-it"]
+    assert _models(agent._build_llm()) == ["llama3.2:3b", "google/gemma-4-31b-it", "openai/gpt-oss-120b"]
 
 
 def test_inference_disabled_groq_alone(monkeypatch):

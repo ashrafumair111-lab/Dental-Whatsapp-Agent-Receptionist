@@ -415,11 +415,11 @@ def _groq(name: str) -> openai.LLM:
 
 
 def _build_llm():
-    """LLM chain, cheapest first: [self-hosted CUSTOM_LLM_*] -> Groq LLM_MODEL -> LiveKit Inference.
+    """LLM chain: [self-hosted CUSTOM_LLM_*] -> LiveKit Inference -> Groq LLM_MODEL (backup).
 
-    Groq is free but rate-limited (its 429s are what made calls go silent); LiveKit Inference is
-    reliable but spends credits. So Groq answers while it can and Inference only takes over when
-    Groq refuses. INFERENCE_LLM_MODEL=none drops Inference; LLM_ORDER=inference puts it first.
+    LiveKit Inference is reliable but spends credits; Groq is free but rate-limited (its 429s made
+    calls go silent). Inference answers and Groq takes over if it fails. LLM_ORDER=groq puts Groq
+    first again; INFERENCE_LLM_MODEL=none drops Inference.
     """
     chain = []
     custom_url = os.environ.get("CUSTOM_LLM_BASE_URL", "").strip()
@@ -433,7 +433,7 @@ def _build_llm():
     groq = [_groq(os.environ.get("LLM_MODEL", "openai/gpt-oss-120b"))] if os.environ.get("GROQ_API_KEY") else []
     inf_model = os.environ.get("INFERENCE_LLM_MODEL", "google/gemma-4-31b-it").strip()
     lk = [] if inf_model.lower() in ("", "none", "off") else [inference.LLM(model=inf_model)]
-    chain += (lk + groq) if os.environ.get("LLM_ORDER", "groq").strip().lower() == "inference" else (groq + lk)
+    chain += (lk + groq) if os.environ.get("LLM_ORDER", "inference").strip().lower() != "groq" else (groq + lk)
     if not chain:
         raise RuntimeError("No LLM configured: set GROQ_API_KEY, INFERENCE_LLM_MODEL or CUSTOM_LLM_BASE_URL")
     logger.info("LLM chain: %s", " -> ".join(m.model for m in chain))
