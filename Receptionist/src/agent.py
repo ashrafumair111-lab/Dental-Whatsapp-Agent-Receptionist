@@ -82,6 +82,65 @@ async def _one_question_only(stream):
             yield item
 
 
+# ----------------- never speak a phone number the caller didn't say ----------------- #
+_D = "0-9۰-۹٠-٩०-९"          # ASCII, Urdu, Arabic, Devanagari digits
+_NUM_RUN = re.compile(rf"[{_D}](?:[\s,.\-]*[{_D}])*")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ASK_PHONE = {"ur": " آپ کا فون نمبر کیا ہے؟", "en": " What's your phone number?"}
+_TO_ASCII = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩०१२३४५६७८९", "012345678901234567890123456789")
+
+
+def _run_is_unheard(run: str, heard: str) -> bool:
+    """A phone-length digit run (7+ digits) the caller never said in this call."""
+    if _ISO_DATE.match(run.strip().translate(_TO_ASCII)):
+        return False
+    d = re.sub(r"\D", "", run.translate(_TO_ASCII))
+    if len(d) < 7:
+        return False
+    options = {d, d.lstrip("0"), d[2:] if d.startswith("92") else d}
+    return not any(o and o in heard for o in options)
+
+
+async def _no_invented_numbers(stream, heard_digits):
+    """Hold back text while a digit run may still be growing; drop the reply at an unheard number.
+
+    heard_digits() returns every digit the caller has said this call (BookingDesk.heard_digits).
+    """
+    pending = ""
+    said = ""
+    stopped = False
+
+    def release(buf: str, final: bool) -> tuple[str, str, bool]:
+        """-> (text safe to speak now, text to keep holding, stop?)"""
+        for m in _NUM_RUN.finditer(buf):
+            if not final and m.end() == len(buf):
+                return buf[: m.start()], buf[m.start():], False   # run may continue in the next chunk
+            if _run_is_unheard(m.group(), heard_digits()):
+                logger.warning("BLOCKED an unheard phone-like number in the reply")
+                lang = reply_language(said + buf[: m.start()]) or "ur"
+                return buf[: m.start()].rstrip(" ,:،") + _ASK_PHONE[lang], "", True
+        return buf, "", False
+
+    async for item in stream:
+        text = item if isinstance(item, str) else getattr(getattr(item, "delta", None), "content", None)
+        if not text:
+            if not isinstance(item, str):
+                yield item          # tool calls and other non-text chunks pass through
+            continue
+        if not stopped:
+            out, pending, stopped = release(pending + text, final=False)
+            said += out
+            if out:
+                yield out
+        if not isinstance(item, str) and getattr(item.delta, "tool_calls", None):
+            item.delta.content = None   # keep the tool call, its text was handled above
+            yield item
+    if pending and not stopped:
+        out, _, _ = release(pending, final=True)
+        if out:
+            yield out
+
+
 MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", "6") or 6)
 _NOTE_MAX_CHARS = 1200
 
@@ -162,7 +221,9 @@ to "move" one. If nothing is found, say the clinic team will call them to help.
 Tool codes: NOT_AVAILABLE -> offer two other times. AUTH_ERROR, SYSTEM_DOWN, INVALID -> nothing was
 booked or changed; the clinic team will call back. UNCONFIRMED -> say plainly you couldn't confirm it
 went through; the team will call to confirm; never retry. MISSING, INVALID_PHONE, EMAIL_NOT_CONFIRMED
--> ask only for that detail. Never read out internal ids. Always keep the caller's details.
+-> ask only for that detail. NOT_HEARD -> the caller hasn't given that number; ask for it.
+Never say a phone number the caller hasn't said in this call. Never read out internal ids.
+Always keep the caller's details.
 
 Answer prices, hours and services only from this info, never invent; else say the team will call back.
 Clinic: {LEGAL}, {ADDRESS}. Phone {PHONE}. Email {EMAIL}.
@@ -288,7 +349,8 @@ class Assistant(Agent):
         stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
         if asyncio.iscoroutine(stream):
             stream = await stream
-        async for item in _one_question_only(stream):
+        guarded = _no_invented_numbers(_one_question_only(stream), lambda: self.desk.heard_digits)
+        async for item in guarded:
             yield item
 
     async def tts_node(self, text, model_settings):
@@ -318,6 +380,8 @@ class Assistant(Agent):
     # ----------------------------- lifecycle ------------------------------ #
     def _on_item(self, ev) -> None:
         if getattr(ev.item, "role", None) == "user":
+            # Digits the caller said: the only source a phone number may come from.
+            self.desk.note_user_text(getattr(ev.item, "text_content", "") or "")
             self.desk.note_user_message()
 
     async def on_enter(self) -> None:
@@ -389,16 +453,19 @@ def _prewarm(proc: JobProcess) -> None:
 def _turn_handling() -> TurnHandlingOptions:
     kwargs = dict(
         turn_detection="vad",
-        # The EOU timer runs from the end of speech, so the floor is max(VAD silence 0.8s, min_delay).
-        # min_delay 1.0 added 0.2s on top of the VAD's own 0.8s; dynamic mode still learns longer
-        # pauses (email spelling) per caller, capped at 3.0s instead of 4.0s.
-        endpointing={"mode": "dynamic", "min_delay": 0.8, "max_delay": 3.0},
+        # min_delay 1.0: callers pause mid phone number ("zero three... one four"); 0.8 cut them off.
+        # Dynamic mode still learns longer pauses per caller, capped at 3.0s.
+        endpointing={"mode": "dynamic", "min_delay": 1.0, "max_delay": 3.0},
         interruption={
             "enabled": True,
             "mode": "adaptive",
             "min_duration": 0.5,
-            "min_words": 1,
-            "false_interruption_timeout": 1.5,
+            # 0 (SDK default): a short "hello?" / "جی؟" must be able to stop the agent.
+            "min_words": 0,
+            # 2.0 (SDK default): a slow transcript on a phone line isn't mistaken for noise, which
+            # made the agent resume its old sentence over the caller.
+            "false_interruption_timeout": 2.0,
+            "resume_false_interruption": True,
         },
     )
     # Preemptive generation starts an LLM request on every final transcript, and again whenever the
@@ -427,16 +494,38 @@ def _build_tts():
                          voice=os.environ.get("TTS_VOICE", DEFAULT_VOICE), language="ur")
 
 
+def _noise_cancellation():
+    """Voice isolation for the caller's audio. NOISE_CANCELLATION=krisp_tel (default) | aic_vf | nc | off.
+
+    krisp_tel: Krisp VIVA tuned for phone audio, LiveKit's recommendation for phone/WhatsApp callers.
+    aic_vf: the previous ai-coustics Voice Focus. nc: Krisp background-noise removal only (no extra cost;
+    voice isolation is billed). Any failure falls back to no filter rather than breaking the call.
+    """
+    mode = os.environ.get("NOISE_CANCELLATION", "krisp_tel").strip().lower()
+    if mode in ("off", "none", "false", "0"):
+        return None
+    try:
+        if mode in ("aic_vf", "ai_coustics"):
+            return ai_coustics.audio_enhancement(model=ai_coustics.EnhancerModel.QUAIL_VF_S)
+        if mode == "nc":
+            from livekit.plugins import noise_cancellation
+            return noise_cancellation.NC()
+        from livekit.plugins import krisp
+        return krisp.voice_isolation_telephony()
+    except Exception as err:  # noqa: BLE001
+        logger.error("noise cancellation %r unavailable (%s); continuing without it", mode, err)
+        return None
+
+
 server = AgentServer(setup_fnc=_prewarm)
 
 
 @server.rtc_session(agent_name="MetaByte Solutions Receptionist")
 async def my_agent(ctx: agents.JobContext):
     audio_input = room_io.AudioInputOptions()
-    if os.environ.get("NOISE_CANCELLATION", "on").lower() not in {"off", "none", "false"}:
-        audio_input.noise_cancellation = ai_coustics.audio_enhancement(
-            model=ai_coustics.EnhancerModel.QUAIL_VF_S
-        )
+    nc = _noise_cancellation()
+    if nc is not None:
+        audio_input.noise_cancellation = nc
 
     session = AgentSession(
         stt=_build_stt(),
@@ -444,6 +533,12 @@ async def my_agent(ctx: agents.JobContext):
         tts=_build_tts(),
         vad=ctx.proc.userdata["vad"],
         turn_handling=_turn_handling(),
+        # Default 3.0s: the agent ignored the caller for the first 3s of every sentence (echo
+        # warm-up). WhatsApp phones cancel echo themselves, so that only made the agent deaf: the
+        # caller repeated themselves and got two answers back-to-back.
+        aec_warmup_duration=float(os.environ.get("AEC_WARMUP", "0.5")),
+        min_consecutive_speech_delay=0.3,   # a breath between back-to-back replies
+        max_tool_steps=3,                   # bound tool loops per turn
     )
 
     # Debug logs: see exactly what the agent hears and says.
@@ -451,6 +546,23 @@ async def my_agent(ctx: agents.JobContext):
     def _heard(ev):
         if getattr(ev, "is_final", False):
             logger.info("HEARD: %s", ev.transcript)
+
+    @session.on("function_tools_executed")
+    def _tools(ev):
+        # What the agent DID, next to what it heard: tool name + result code; phones masked.
+        for call, out in zip(getattr(ev, "function_calls", []), getattr(ev, "function_call_outputs", [])):
+            result = (getattr(out, "output", "") or "") if out is not None else ""
+            code = result.split(":", 1)[0][:30] if result else "-"
+            args = re.sub(r"\d(?=\d{3})", "*", getattr(call, "arguments", "") or "")[:160]
+            logger.info("TOOL %s %s -> %s", call.name, args, code)
+
+    @session.on("agent_state_changed")
+    def _agent_state(ev):
+        logger.info("STATE agent %s -> %s", ev.old_state, ev.new_state)
+
+    @session.on("user_state_changed")
+    def _user_state(ev):
+        logger.info("STATE user %s -> %s", ev.old_state, ev.new_state)
 
     @session.on("conversation_item_added")
     def _item(ev):

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
@@ -21,6 +22,52 @@ from typing import Callable
 from cal_tools import TZ, CalError, clean_email, fmt_time, normalize_phone, now, say_phone, say_when
 
 logger = logging.getLogger("clinic")
+
+
+# ----------------------- phone-number provenance ------------------------ #
+# A phone number may only be used (read back, booked, looked up) if the caller actually said it.
+# This is a structural check on digits, not intent classification: it blocks numbers the model
+# invents or picks up from nowhere ("your number is 0340 7..." when the caller said none).
+_DIGIT_WORDS = {
+    # English
+    "zero": "0", "oh": "0", "o": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    # Urdu script
+    "صفر": "0", "زیرو": "0", "ایک": "1", "دو": "2", "تین": "3", "چار": "4", "پانچ": "5",
+    "چھ": "6", "چھے": "6", "سات": "7", "آٹھ": "8", "نو": "9",
+    # Hindi script (speech-to-text returns spoken Urdu in Devanagari)
+    "शून्य": "0", "ज़ीरो": "0", "जीरो": "0", "एक": "1", "दो": "2", "तीन": "3", "चार": "4",
+    "पांच": "5", "पाँच": "5", "छह": "6", "छः": "6", "छे": "6", "सात": "7", "आठ": "8", "नौ": "9",
+}
+_REPEAT = {"double": 2, "triple": 3, "ڈبل": 2, "डबल": 2, "ٹرپل": 3, "ट्रिपल": 3}
+_NATIVE_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩०१२३४५६७८९", "012345678901234567890123456789")
+# Split on spaces/punctuation only: Devanagari vowel signs are not "word" characters to \w.
+_TOKEN = re.compile(r"\d+|[^\s\d.,!?;:'\"()\[\]\-–—،۔।؟/+]+", re.UNICODE)
+
+
+def digits_heard(text: str) -> str:
+    """All digits in a caller utterance, from numerals or digit words, in order."""
+    out: list[str] = []
+    repeat = 1
+    for tok in _TOKEN.findall((text or "").translate(_NATIVE_DIGITS).lower()):
+        if tok.isdigit():
+            out.append(tok[0] * repeat + tok[1:])
+            repeat = 1
+        elif tok in _REPEAT:
+            repeat = _REPEAT[tok]
+        elif tok in _DIGIT_WORDS:
+            out.append(_DIGIT_WORDS[tok] * repeat)
+            repeat = 1
+    return "".join(out)
+
+
+def national_digits(e164: str) -> str:
+    """'+923142959358' -> '3142959358' (what callers say after the leading 0 / country code)."""
+    import phonenumbers
+    try:
+        return str(phonenumbers.parse(e164, None).national_number)
+    except Exception:  # noqa: BLE001
+        return e164.lstrip("+")
 
 
 class BookingRefused(Exception):
@@ -90,8 +137,21 @@ class BookingDesk:
         self.move: Move | None = None       # reviewed move awaiting the caller's yes
         self.move_turn: int | None = None
         self.move_unconfirmed = False
+        self.heard_digits = ""              # every digit the caller has said this call, in order
 
     # ------------------------------ events ------------------------------- #
+    def note_user_text(self, text: str) -> None:
+        self.heard_digits += digits_heard(text)
+
+    def was_heard(self, e164: str) -> bool:
+        return national_digits(e164) in self.heard_digits
+
+    def _require_heard(self, e164: str) -> None:
+        if not self.was_heard(e164):
+            logger.warning("NOT_HEARD: model passed a phone the caller didn't say (…%s)", e164[-3:])
+            raise BookingRefused("NOT_HEARD: the caller hasn't said this number. Don't say or guess any "
+                                 "number; ask the caller for their phone number.")
+
     def note_user_message(self) -> None:
         self.user_turns += 1
 
@@ -149,6 +209,7 @@ class BookingDesk:
         e164 = normalize_phone(raw)
         if not e164:
             raise BookingRefused("INVALID_PHONE: that isn't a complete phone number. Ask for it once more.")
+        self._require_heard(e164)
         self.readback_turn = self.user_turns
         return say_phone(e164)
 
@@ -167,6 +228,7 @@ class BookingDesk:
         e164 = normalize_phone(phone)
         if not e164:
             raise BookingRefused("INVALID_PHONE: that phone number isn't valid. Ask for it once more.")
+        self._require_heard(e164)
         mail = None
         if (email or "").strip():
             mail = clean_email(email)
@@ -295,6 +357,7 @@ class BookingDesk:
         e164 = normalize_phone(phone)
         if not e164:
             raise BookingRefused("INVALID_PHONE: that phone number isn't valid. Ask for it once more.")
+        self._require_heard(e164)
         emails = [self._fallback_email(e164.lstrip("+"))]
         if (email or "").strip():
             mail = clean_email(email)

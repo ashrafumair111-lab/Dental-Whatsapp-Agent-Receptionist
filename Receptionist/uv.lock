@@ -1036,6 +1036,38 @@ wheels = [
 ]
 
 [[package]]
+name = "livekit-plugins-krisp"
+version = "0.4.11"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "livekit" },
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-krisp-internal" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ab/a5/d6888f3fefb49f86aeb54cd50ed0eda61fb4c5a0af1083888a18f1c959d3/livekit_plugins_krisp-0.4.11.tar.gz", hash = "sha256:352f4dcf253b1e77fa550381601375cf5047eb3f68724dfaba7fed4118fbbb93", size = 13238, upload-time = "2026-11-05T19:46:30.003Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/95/ba/404714db6f2a8bef5bc2ae1553d81769a2ec479f200e2f06ad747ba7100d/livekit_plugins_krisp-0.4.11-py3-none-any.whl", hash = "sha256:8f8d2891f745e7b217f24095b5932b17258913c87021a1978296c6b162956b0e", size = 16500, upload-time = "2026-11-05T19:46:28.635Z" },
+]
+
+[[package]]
+name = "livekit-plugins-krisp-internal"
+version = "0.2.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "livekit" },
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ef/9a/0581e06d60f22f5960503c370fcaf39e8db60cee1ce89fb4efe1fb5c1707/livekit_plugins_krisp_internal-0.2.3.tar.gz", hash = "sha256:aeb59768486b2a31cb572d23559fdd6b672bf56661187d4e347dba5e97eb2a69", size = 71016101, upload-time = "2026-10-29T12:09:07.582Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b1/b4/b4305161b08d1c838cec1d80c5883f6cf3eaa34e283b33faf72c208eea8c/livekit_plugins_krisp_internal-0.2.3-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:5c170d4cc0a177c0e1aaec0310f90c48b6b5383b0d3cceff2228129d670b5734", size = 58866943, upload-time = "2026-10-29T12:08:48.445Z" },
+    { url = "https://files.pythonhosted.org/packages/79/fa/05318aed8416e7f2778288cda673b4b7d181171120b424d6ac049029c167/livekit_plugins_krisp_internal-0.2.3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:b9c22dcb4b1b270b565ebd5a8703987956e6c26705637d31c60edf43a8a3560a", size = 57979751, upload-time = "2026-10-29T12:08:52.286Z" },
+    { url = "https://files.pythonhosted.org/packages/02/9f/84189d04833936f574b285d2eb22e919eed39ae858cfadbe9685bc626cb1/livekit_plugins_krisp_internal-0.2.3-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7094f1de7750275ef89080a7cb87b45d6fe9ce484047f5926ae3d5c38fb46b1b", size = 64788076, upload-time = "2026-10-29T12:08:56.139Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/2c/ad5415194f654ada392c93e1ae29d4c2aa1ac8c86eef8fd80bea7134ae7d/livekit_plugins_krisp_internal-0.2.3-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:22240e40403a348a794e88e76c74e4fdab3c497703aa3bd9bf78c9543890503a", size = 71138387, upload-time = "2026-10-29T12:09:00.096Z" },
+    { url = "https://files.pythonhosted.org/packages/98/47/37b8595164ed4c1475166fd5ea47f71eb301846651d4a88ea068d8914fd8/livekit_plugins_krisp_internal-0.2.3-cp310-abi3-win_amd64.whl", hash = "sha256:da558b85f35b5b0896f071a2c94360cce16ffdc0dc9595efdb873200c5983105", size = 58510708, upload-time = "2026-10-29T12:09:03.436Z" },
+]
+
+[[package]]
 name = "livekit-plugins-openai"
 version = "1.8.11"
 source = { registry = "https://pypi.org/simple" }
@@ -1960,6 +1992,7 @@ dependencies = [
     { name = "livekit-plugins-ai-coustics" },
     { name = "livekit-plugins-azure" },
     { name = "livekit-plugins-deepgram" },
+    { name = "livekit-plugins-krisp" },
     { name = "livekit-plugins-openai" },
     { name = "livekit-plugins-silero" },
     { name = "phonenumbers" },
@@ -1982,6 +2015,7 @@ requires-dist = [
     { name = "livekit-plugins-ai-coustics", specifier = ">=0.2" },
     { name = "livekit-plugins-azure", specifier = ">=1.8" },
     { name = "livekit-plugins-deepgram", specifier = ">=1.8" },
+    { name = "livekit-plugins-krisp", specifier = ">=0.4.11" },
     { name = "livekit-plugins-openai", specifier = ">=1.8" },
     { name = "livekit-plugins-silero", specifier = ">=0.10" },
     { name = "phonenumbers", specifier = ">=8.13" },

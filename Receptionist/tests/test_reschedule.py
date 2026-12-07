@@ -19,7 +19,10 @@ ALIAS = "clinic+923142959358@example.com"
 
 
 def desk_for(cal) -> BookingDesk:
-    return BookingDesk(cal, fallback_email=lambda d: f"clinic+{d}@example.com")
+    desk = BookingDesk(cal, fallback_email=lambda d: f"clinic+{d}@example.com")
+    # The caller said these numbers earlier in the call (phones are only accepted if heard).
+    desk.note_user_text("my number is 0314 2959358, my brother's is 0300 1234567")
+    return desk
 
 
 def with_booking(day, *, free=("17:00", "18:00"), **kw) -> FakeCal:
