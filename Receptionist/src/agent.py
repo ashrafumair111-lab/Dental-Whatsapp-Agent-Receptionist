@@ -12,7 +12,8 @@ import asyncio
 import logging
 import os
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Literal
 
 from dotenv import load_dotenv
 from livekit import agents
@@ -20,11 +21,11 @@ from livekit.agents import (Agent, AgentServer, AgentSession, JobProcess, RunCon
                             function_tool, inference, room_io)
 from livekit.agents import llm as llm_mod
 from livekit.agents.beta.tools import EndCallTool
-from livekit.agents.llm.tool_context import ToolError
+from livekit.agents.llm.tool_context import ToolError, ToolResult
 from livekit.plugins import ai_coustics, openai, silero
 
 from booking import BookingDesk, BookingRefused
-from cal_tools import Cal, now, spell_email
+from cal_tools import Cal, now, say_when, spell_email
 
 logger = logging.getLogger("clinic")
 logger.setLevel(logging.INFO)
@@ -208,9 +209,10 @@ Booking needs: service, day, time, full name, phone, email (optional).
 - "Yes"/"جی"/"ٹھیک ہے" answers only your last question. On a correction, use the new value and re-confirm only it.
 - If asked something else mid-booking, answer briefly, then continue with the next missing detail.
 
-NEW BOOKING: when everything is known, call review_booking (again after any change), then summarize
-service, day and time in one sentence and ask whether to book. Only after the caller agrees, call
-book_appointment once with the same details. Say "booked" only when it returns BOOKED.
+NEW BOOKING: when everything is known, call review_booking with the selected date and time, again
+after any change. Pass the caller's language. The tool asks the caller to confirm the exact weekday,
+calendar date and time. Wait for that question instead of summarizing the slot yourself. Only after
+the caller agrees, call book_appointment once with the same details. Say "booked" only when it returns BOOKED.
 
 RESCHEDULE (move an existing appointment): ask for the phone number it was booked with (skip if
 known), call find_booking, then get the new day/time, check_availability, call review_reschedule
@@ -242,6 +244,27 @@ def reply_language(text: str) -> str | None:
     if _URDU.search(text):
         return "ur"
     return "en" if len(_LATIN.findall(text)) >= 12 else None
+
+
+_URDU_WEEKDAYS = ("پیر", "منگل", "بدھ", "جمعرات", "جمعہ", "ہفتہ", "اتوار")
+_URDU_MONTHS = ("جنوری", "فروری", "مارچ", "اپریل", "مئی", "جون", "جولائی", "اگست", "ستمبر", "اکتوبر", "نومبر", "دسمبر")
+
+
+def booking_confirmation(service: str, start: datetime, language: Literal["en", "ur"]) -> str:
+    if language == "en":
+        return f"Should I book your {service} appointment for {say_when(start)}?"
+    hour = start.hour % 12 or 12
+    time = f"{hour}:{start.minute:02d}" if start.minute else str(hour)
+    if 5 <= start.hour < 12:
+        period = "صبح"
+    elif 12 <= start.hour < 16:
+        period = "دوپہر"
+    elif 16 <= start.hour < 20:
+        period = "شام"
+    else:
+        period = "رات"
+    day = f"{_URDU_WEEKDAYS[start.weekday()]}، {start.day} {_URDU_MONTHS[start.month - 1]}"
+    return f"کیا میں آپ کی {service} کی اپائنٹمنٹ {day}، {period} {time} بجے بک کر دوں؟"
 
 
 class Assistant(Agent):
@@ -284,15 +307,20 @@ class Assistant(Agent):
     @function_tool
     async def review_booking(
         self, ctx: RunContext, service: str, date: str, time: str, name: str, phone: str, email: str = "",
-        add_another: bool = False,
-    ) -> str:
-        """Validate the complete details and hold them for the caller's confirmation. Call when service,
+        add_another: bool = False, language: Literal["en", "ur"] = "ur",
+    ) -> str | ToolResult:
+        """Validate the details and speak the confirmation question in language (en or ur). Call when service,
         date (YYYY-MM-DD), time (24h HH:MM), full name and phone are known. email only if read back and
         confirmed. Call again if any detail changes. add_another=true only if the caller, already booked
-        in this call, clearly wants an additional separate appointment."""
+        in this call, clearly wants an additional separate appointment. Wait for the caller after this tool."""
         try:
             async with ctx.with_filler("ایک لمحہ۔", delay=1.2):
-                return await self.desk.review(service, date, time, name, phone, email, add_another)
+                result = await self.desk.review(service, date, time, name, phone, email, add_another)
+                draft = self.desk.draft
+            if result.startswith("READY_TO_CONFIRM:") and draft is not None:
+                ctx.session.say(booking_confirmation(draft.service, draft.start, language))
+                return ToolResult(output=result, reply_required=False)
+            return result
         except BookingRefused as err:
             raise ToolError(str(err)) from err
 
