@@ -1,0 +1,64 @@
+name: Deploy WhatsApp voice agent
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jarvis-whatsapp-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check agent target and install verified LiveKit CLI
+        working-directory: Receptionist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+          config = tomllib.loads(Path("livekit.toml").read_text())
+          if config["project"]["subdomain"] != "jarvis-fx99558r" or config["agent"]["id"] != "CA_rdYxHSMD9jWh":
+              raise SystemExit("Unexpected project or agent")
+          PY
+          python -m compileall -q src
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/livekit/livekit-cli/releases/download/v3.0.2/lk_3.0.2_linux_amd64.tar.gz -o lk.tar.gz
+          echo 'dd942cea1be7a9bd7731cb571da8b0b803100885428b1828c172181d4183f76f  lk.tar.gz' | sha256sum -c -
+          tar -xzf lk.tar.gz lk
+      - name: Deploy existing Jarvis agent with Urdu forms
+        working-directory: Receptionist
+        env:
+          LIVEKIT_URL: wss://jarvis-fx99558r.livekit.cloud
+          LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
+          LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          LIVEKIT_LEGACY_AUTH: "1"
+          LK_NO_SKILLS_PROMPT: "1"
+        run: |
+          set -euo pipefail
+          for key in LIVEKIT_API_KEY LIVEKIT_API_SECRET SUPABASE_SERVICE_ROLE_KEY; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Missing repository secret $key"
+              exit 1
+            fi
+          done
+          umask 077
+          file="$(mktemp "$RUNNER_TEMP/intake.XXXXXX")"
+          trap 'rm -f "$file"' EXIT
+          {
+            echo 'WHATSAPP_CALL_FORMS=on'
+            echo 'SUPABASE_URL=https://krrtaheoytzsrgsplogr.supabase.co'
+            printf 'SUPABASE_SERVICE_ROLE_KEY=%s\n' "$SUPABASE_SERVICE_ROLE_KEY"
+          } > "$file"
+          unset SUPABASE_SERVICE_ROLE_KEY
+          "$RUNNER_TEMP/lk" agent deploy --id CA_rdYxHSMD9jWh --secrets-file "$file" --yes
+          "$RUNNER_TEMP/lk" agent status --id CA_rdYxHSMD9jWh
