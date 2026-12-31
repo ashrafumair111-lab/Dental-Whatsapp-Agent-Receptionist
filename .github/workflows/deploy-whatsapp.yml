@@ -1,8 +1,5 @@
 name: Deploy WhatsApp voice agent
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/deploy-whatsapp.yml']
   workflow_dispatch:
     inputs:
       test_form:
@@ -19,7 +16,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.before == '4d0362d63ccb1bf35b9016b0b732e8a28b481cc4')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -60,11 +57,6 @@ jobs:
               exit 1
             fi
           done
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            "$RUNNER_TEMP/lk" agent deploy --id CA_rdYxHSMD9jWh --yes
-            "$RUNNER_TEMP/lk" agent status --id CA_rdYxHSMD9jWh
-            exit 0
-          fi
           umask 077
           file="$(mktemp "$RUNNER_TEMP/intake.XXXXXX")"
           trap 'rm -f "$file"' EXIT
