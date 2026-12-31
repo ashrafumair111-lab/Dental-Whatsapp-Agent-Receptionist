@@ -281,7 +281,10 @@ class Assistant(Agent):
                 "\nAfter each caller answer with new or corrected intake details, call "
                 "update_call_form immediately, including for partial inquiries. Use Urdu script "
                 "for names and descriptive fields. Keep the email in Latin script and phone in "
-                "digits. Do not announce saves or wait for booking. This tool never books a slot."
+                "digits. Never ask for, confirm or request clarification of a postal address. "
+                "Only if the caller volunteers their own address, pass it in Urdu script as "
+                "address, preserving any numbers. Never infer it from a location question. "
+                "Do not announce saves or wait for booking. This tool never books a slot."
             )
         super().__init__(instructions=prompt, tools=tools)
         self.cal = calendar
