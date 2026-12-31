@@ -15,6 +15,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Literal
 
+import aiohttp
 from dotenv import load_dotenv
 from livekit import agents
 from livekit.agents import (Agent, AgentServer, AgentSession, JobProcess, RunContext, TurnHandlingOptions,
@@ -302,8 +303,10 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
                 "address, preserving any numbers. Never infer it from a location question. "
                 "Do not announce saves or wait for booking. This tool never books a slot."
             )
-        if room_name.startswith("whatsapp-"):
-            prompt += ("\nSpeak calmly. Use short, complete sentences with natural punctuation. "
+        whatsapp = room_name.startswith("whatsapp-")
+        if whatsapp:
+            prompt += ("\nGreet warmly. If the caller is worried or in pain, briefly acknowledge it gently. "
+                       "Stay calm for intake. Sound pleased on confirmed bookings only. Never output tone tags. Use short, complete sentences with natural punctuation. "
                        "Ask one question per turn. Write spoken Urdu dates and times in words. "
                        "Keep tool arguments and exact readbacks unchanged.")
         self._test_tools = tools.copy() if form and form.test_mode else None
@@ -312,6 +315,7 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
         self.desk = desk
         self.form = form
         self._tts_lang = "ur"
+        self._delivery = 1 if whatsapp else None
 
     # ------------------------------- tools -------------------------------- #
     @function_tool
@@ -411,6 +415,8 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
     async def llm_node(self, chat_ctx, tools, model_settings):
         # Send only the last MAX_HISTORY_TURNS turns in full (latency), but never lose intake facts:
         # older caller lines and the code-owned booking state ride along as one short note.
+        if self._delivery is not None:
+            self._delivery = turn_delivery(chat_ctx.items)
         chat_ctx = trim_history(chat_ctx, MAX_HISTORY_TURNS, self.desk.facts())
         if self._test_tools is not None:
             tools = self._test_tools
@@ -431,11 +437,11 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
             lang = reply_language("".join(head))
             if lang:
                 break
-        if lang and tts is not None and hasattr(tts, "update_options") and lang != self._tts_lang:
-            if isinstance(tts, deepgram.TTSv2):
-                tts.update_options(model=WHATSAPP_VOICES[lang])
-            else:
-                tts.update_options(language=lang)
+        if isinstance(tts, WhatsAppFlux):
+            self._tts_lang = lang or self._tts_lang
+            tts.select_delivery(self._tts_lang, self._delivery or 0)
+        elif lang and hasattr(tts, "update_options") and lang != self._tts_lang:
+            tts.update_options(language=lang)
             self._tts_lang = lang
 
         async def replay():
@@ -450,6 +456,8 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
     # ----------------------------- lifecycle ------------------------------ #
     def _on_item(self, ev) -> None:
         if getattr(ev.item, "role", None) == "user":
+            if self._delivery is not None:
+                self._delivery = caller_delivery(ev.item.text_content or "")
             # Digits the caller said: the only source a phone number may come from.
             self.desk.note_user_text(getattr(ev.item, "text_content", "") or "")
             self.desk.note_user_message()
@@ -558,6 +566,70 @@ DEFAULT_VOICE = "66d882f5-3076-4b4c-a30f-e1db8b01ed6b"
 WHATSAPP_VOICES = {"ur": "flux-usman-ur", "en": "flux-cliff-en"}
 
 
+# Flux 1.8.11 exposes speed but not expressivity. This adapter only affects the
+# streaming WhatsApp path. LiveKit still owns framing, cancellation and pooling.
+class WhatsAppFlux(deepgram.TTSv2):
+    def __init__(self):
+        self.level = 1  # warm welcome, including the test form
+        self.default_only = False
+        super().__init__(model=WHATSAPP_VOICES["ur"], speed=0.90, mip_opt_out=True)
+
+    def select_delivery(self, language, level):
+        model = WHATSAPP_VOICES[language]
+        level = 0 if self.default_only else level
+        if (model, level) != (self.model, self.level):
+            self.level = level
+            # Reapplying the model retires old sockets even for a tone-only
+            # change. Checked-out sockets finish before the pool closes them.
+            self.update_options(model=model)
+        logger.info("WhatsApp Flux model=%s expressivity=%d", model, level)
+
+    async def _connect_ws(self, timeout):
+        if self.default_only or not self.level:
+            return await super()._connect_ws(timeout)
+        opts = self._opts
+        params = {"model": opts.model, "encoding": opts.encoding, "sample_rate": opts.sample_rate,
+                  "mip_opt_out": "true", "speed": opts.speed, "expressivity": self.level}
+        try:
+            return await asyncio.wait_for(self._ensure_session().ws_connect(
+                "wss://api.deepgram.com/v2/speak", params=params,
+                headers={"Authorization": f"Token {opts.api_key}"}), timeout)
+        except aiohttp.WSServerHandshakeError as exc:
+            if exc.status not in (400, 422):
+                raise
+            self.default_only = True
+            logger.warning("Flux rejected voice controls, using default delivery for this call")
+            return await super()._connect_ws(timeout)
+
+
+_DISTRESS = re.compile(
+    r"درد|تکلیف|سوجن|خون|گھبرا|پریشان|ڈر لگ|خوف|دکھ رہا|"
+    r"दर्द|तकलीफ|तकलीफ़|सूजन|खून|घबरा|परेशान|डर लग|"
+    r"\b(?:pain(?:ful)?|toothache|hurts?|aching|bleeding|swollen|swelling|scared|"
+    r"nervous|anxious|worried|afraid|dard|takleef|taklif|soojan|sujan|khoon|"
+    r"ghabra\w*|pareshan|dar lag\w*)\b", re.I)
+
+
+def caller_delivery(text):
+    # Ignore simple negations without suppressing a second sign of distress.
+    text = re.sub(r"درد نہیں|दर्द नहीं|\b(?:no pain|pain[- ]free|dard nah[iy]\w*)\b",
+                  "", text, flags=re.I)
+    return -1 if _DISTRESS.search(text) else 0
+
+
+def turn_delivery(items):
+    # Only a successful tool result from this turn can brighten a confirmation.
+    booked = False
+    for item in reversed(items):
+        if item.type == "function_call_output" and not item.is_error:
+            result = item.output or ""
+            if result.startswith(("BOOKED:", "MOVED:")) and "awaiting" not in result.lower():
+                booked = True
+        if item.type == "message" and item.role == "user":
+            return caller_delivery(item.text_content or "") or int(booked)
+    return 0
+
+
 def _build_stt(*, whatsapp=False):
     if whatsapp:
         return deepgram.STT(model="nova-3", language="multi", mip_opt_out=True)
@@ -569,7 +641,7 @@ def _build_stt(*, whatsapp=False):
 
 def _build_tts(*, whatsapp=False):
     if whatsapp:
-        return deepgram.TTSv2(model=WHATSAPP_VOICES["ur"], speed=0.90, mip_opt_out=True)
+        return WhatsAppFlux()
     return inference.TTS(model=os.environ.get("TTS_INFERENCE_MODEL", "cartesia/sonic-3.6"),
                          voice=os.environ.get("TTS_VOICE", DEFAULT_VOICE), language="ur")
 
