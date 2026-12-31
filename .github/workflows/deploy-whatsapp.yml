@@ -1,6 +1,11 @@
 name: Deploy WhatsApp voice agent
 on:
   workflow_dispatch:
+    inputs:
+      test_form:
+        description: "Test form - ask five meeting questions on every WhatsApp call"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +47,7 @@ jobs:
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           LIVEKIT_LEGACY_AUTH: "1"
+          TEST_FORM: ${{ inputs.test_form && 'on' || 'off' }}
           LK_NO_SKILLS_PROMPT: "1"
         run: |
           set -euo pipefail
@@ -56,6 +62,7 @@ jobs:
           trap 'rm -f "$file"' EXIT
           {
             echo 'WHATSAPP_CALL_FORMS=on'
+            echo "WHATSAPP_TEST_FORM=$TEST_FORM"
             echo 'SUPABASE_URL=https://krrtaheoytzsrgsplogr.supabase.co'
             printf 'SUPABASE_SERVICE_ROLE_KEY=%s\n' "$SUPABASE_SERVICE_ROLE_KEY"
           } > "$file"
