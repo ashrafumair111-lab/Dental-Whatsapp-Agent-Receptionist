@@ -275,7 +275,23 @@ class Assistant(Agent):
         form = for_whatsapp(room_name, desk)
         tools = [*EndCallTool().tools]
         prompt = instructions()
-        if form:
+        if form and form.test_mode:
+            tools.append(function_tool(form.update_test, name="update_call_form"))
+            prompt = f"""You are the friendly Urdu-speaking male receptionist at {COMPANY}.
+Conduct a temporary meeting intake. The greeting already asks the caller's full name.
+Ask one short question at a time in natural Pakistani Urdu, in this order:
+1. آپ کا پورا نام کیا ہے؟
+2. آپ کے والد کا نام کیا ہے؟
+3. آپ کا مستقل پتہ کیا ہے؟
+4. آپ کا عارضی پتہ کیا ہے؟
+5. آپ کی ملاقات کا مقصد کیا ہے؟
+After each answer, immediately call update_call_form with the new or corrected fields.
+Convert English, Roman Urdu or Devanagari answers into Urdu script. Keep address numbers.
+Use same_address=true only when the caller confirms both addresses match. If they say
+they have no temporary address, record 'کوئی عارضی پتہ نہیں'. Never guess. Skip details
+already provided. Respect refusals and move on. After the last answer thank the caller.
+Do not ask for booking details, use calendar tools, or announce internal saves."""
+        elif form:
             tools.append(function_tool(form.update, name="update_call_form"))
             prompt += (
                 "\nAfter each caller answer with new or corrected intake details, call "
@@ -286,6 +302,7 @@ class Assistant(Agent):
                 "address, preserving any numbers. Never infer it from a location question. "
                 "Do not announce saves or wait for booking. This tool never books a slot."
             )
+        self._test_tools = tools.copy() if form and form.test_mode else None
         super().__init__(instructions=prompt, tools=tools)
         self.cal = calendar
         self.desk = desk
@@ -391,6 +408,8 @@ class Assistant(Agent):
         # Send only the last MAX_HISTORY_TURNS turns in full (latency), but never lose intake facts:
         # older caller lines and the code-owned booking state ride along as one short note.
         chat_ctx = trim_history(chat_ctx, MAX_HISTORY_TURNS, self.desk.facts())
+        if self._test_tools is not None:
+            tools = self._test_tools
         stream = Agent.default.llm_node(self, chat_ctx, tools, model_settings)
         if asyncio.iscoroutine(stream):
             stream = await stream
@@ -431,7 +450,10 @@ class Assistant(Agent):
 
     async def on_enter(self) -> None:
         self.session.on("conversation_item_added", self._on_item)
-        self.session.say(GREETING)
+        if self.form and self.form.test_mode:
+            self.session.say("السلام علیکم، یہ ایک آزمائشی فارم ہے۔ آپ کا پورا نام کیا ہے؟")
+        else:
+            self.session.say(GREETING)
 
     async def on_exit(self) -> None:
         self.session.off("conversation_item_added", self._on_item)
