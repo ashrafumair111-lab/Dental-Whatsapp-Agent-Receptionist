@@ -14,12 +14,14 @@ def validated(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a form")
     result = {}
-    for key in ("name", "doctor", "service", "reason", "date", "time"):
+    for key in ("name", "doctor", "service", "reason", "date", "time", "address"):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             continue
         value = value.strip()
         if re.search(r"[A-Za-z\u0900-\u097f]", value):
+            continue
+        if key == "address" and not re.search(r"[ء-غف-يٹپچڈڑژکگںھہۂۃیئے]", value):
             continue
         if key in ("date", "time") or re.search(r"[\u0620-\u06ff]", value):
             result[key] = value[:300]
@@ -45,13 +47,16 @@ class CallForm:
 
     async def update(self, name: str = "", phone: str = "", email: str = "",
                      service: str = "", reason: str = "", doctor: str = "",
-                     date: str = "", time: str = "") -> str:
+                     date: str = "", time: str = "", address: str = "") -> str:
         """Record only caller-provided details as soon as known, even without a booking.
         Send changed fields only. Use Urdu script for names, doctor, service, brief reason,
         requested date and time. Use digits for phone and Latin script for email.
+        Optional address: only the patient's own physical address volunteered by the caller.
+        Write it in Urdu script, keeping house and street numbers. Never ask for it or for
+        missing parts, even if validation fails. Exclude clinic addresses and directions.
         Never supply guesses, conversation excerpts or a diagnosis."""
         data = dict(name=name, phone=phone, email=email, service=service,
-                    reason=reason, doctor=doctor, date=date, time=time)
+                    reason=reason, doctor=doctor, date=date, time=time, address=address)
         data = {key: value for key, value in data.items() if value}
         patch = validated(data)
         if patch:
