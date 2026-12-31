@@ -24,6 +24,7 @@ from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.llm.tool_context import ToolError, ToolResult
 from livekit.plugins import ai_coustics, openai, silero
 
+from call_form import for_whatsapp
 from booking import BookingDesk, BookingRefused
 from cal_tools import Cal, now, say_when, spell_email
 
@@ -268,11 +269,24 @@ def booking_confirmation(service: str, start: datetime, language: Literal["en", 
 
 
 class Assistant(Agent):
-    def __init__(self, cal: Cal | None = None) -> None:
-        end_call = EndCallTool()
-        super().__init__(instructions=instructions(), tools=[*end_call.tools])
-        self.cal = cal or Cal()
-        self.desk = BookingDesk(self.cal, fallback_email=_fallback_email)
+    def __init__(self, cal: Cal | None = None, *, room_name: str = "") -> None:
+        calendar = cal or Cal()
+        desk = BookingDesk(calendar, fallback_email=_fallback_email)
+        form = for_whatsapp(room_name, desk)
+        tools = [*EndCallTool().tools]
+        prompt = instructions()
+        if form:
+            tools.append(function_tool(form.update, name="update_call_form"))
+            prompt += (
+                "\nAfter each caller answer with new or corrected intake details, call "
+                "update_call_form immediately, including for partial inquiries. Use Urdu script "
+                "for names and descriptive fields. Keep the email in Latin script and phone in "
+                "digits. Do not announce saves or wait for booking. This tool never books a slot."
+            )
+        super().__init__(instructions=prompt, tools=tools)
+        self.cal = calendar
+        self.desk = desk
+        self.form = form
         self._tts_lang = "ur"
 
     # ------------------------------- tools -------------------------------- #
@@ -569,20 +583,13 @@ async def my_agent(ctx: agents.JobContext):
         max_tool_steps=3,                   # bound tool loops per turn
     )
 
-    # Debug logs: see exactly what the agent hears and says.
-    @session.on("user_input_transcribed")
-    def _heard(ev):
-        if getattr(ev, "is_final", False):
-            logger.info("HEARD: %s", ev.transcript)
-
     @session.on("function_tools_executed")
     def _tools(ev):
         # What the agent DID, next to what it heard: tool name + result code; phones masked.
         for call, out in zip(getattr(ev, "function_calls", []), getattr(ev, "function_call_outputs", [])):
             result = (getattr(out, "output", "") or "") if out is not None else ""
             code = result.split(":", 1)[0][:30] if result else "-"
-            args = re.sub(r"\d(?=\d{3})", "*", getattr(call, "arguments", "") or "")[:160]
-            logger.info("TOOL %s %s -> %s", call.name, args, code)
+            logger.info("TOOL %s -> %s", call.name, code if call.name != "update_call_form" else "intake")
 
     @session.on("agent_state_changed")
     def _agent_state(ev):
@@ -595,7 +602,6 @@ async def my_agent(ctx: agents.JobContext):
     @session.on("conversation_item_added")
     def _item(ev):
         item = ev.item
-        logger.info("%s: %s", getattr(item, "role", "?"), getattr(item, "text_content", ""))
         # Per-turn latency from the SDK's MetricsReport, so real calls can be measured.
         m = getattr(item, "metrics", None) or {}
         keys = ("transcription_delay", "end_of_turn_delay", "llm_node_ttft", "tts_node_ttfb", "e2e_latency")
@@ -603,9 +609,18 @@ async def my_agent(ctx: agents.JobContext):
         if parts:
             logger.info("LATENCY %s %s", getattr(item, "role", "?"), parts)
 
+    assistant = Assistant(room_name=ctx.job.room.name)
+    if assistant.form:
+        ctx.add_shutdown_callback(assistant.form.close)
+
+        @session.on("function_tools_executed")
+        def _sync_booking(ev):
+            if assistant.desk.booking_uid:
+                assistant.form.schedule()
+
     await session.start(
         room=ctx.room,
-        agent=Assistant(),
+        agent=assistant,
         room_options=room_io.RoomOptions(audio_input=audio_input),
     )
 
