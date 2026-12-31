@@ -14,14 +14,15 @@ def validated(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a form")
     result = {}
-    for key in ("name", "doctor", "service", "reason", "date", "time", "address"):
+    for key in ("name", "doctor", "service", "reason", "date", "time", "address",
+                "father_name", "permanent_address", "temporary_address", "meeting_purpose"):
         value = data.get(key)
         if not isinstance(value, str) or not value.strip():
             continue
         value = value.strip()
         if re.search(r"[A-Za-z\u0900-\u097f]", value):
             continue
-        if key == "address" and not re.search(r"[ء-غف-يٹپچڈڑژکگںھہۂۃیئے]", value):
+        if key in ("address", "permanent_address", "temporary_address", "father_name", "meeting_purpose") and not re.search(r"[ء-غف-يٹپچڈڑژکگںھہۂۃیئے]", value):
             continue
         if key in ("date", "time") or re.search(r"[\u0620-\u06ff]", value):
             result[key] = value[:300]
@@ -40,6 +41,7 @@ class CallForm:
         self.desk = desk
         self.url = os.getenv("SUPABASE_URL", "").rstrip("/")
         self.key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        self.test_mode = os.getenv("WHATSAPP_TEST_FORM") == "on"
         self.fields = {}
         self.task = None
         self.revision = 0
@@ -57,6 +59,24 @@ class CallForm:
         Never supply guesses, conversation excerpts or a diagnosis."""
         data = dict(name=name, phone=phone, email=email, service=service,
                     reason=reason, doctor=doctor, date=date, time=time, address=address)
+        return self._record(data)
+
+    async def update_test(self, name: str = "", father_name: str = "",
+                          permanent_address: str = "", temporary_address: str = "",
+                          meeting_purpose: str = "", same_address: bool = False) -> str:
+        """Save supplied or corrected meeting answers in Urdu script, preserving numbers.
+        Set same_address only if the caller explicitly says both addresses are the same."""
+        data = dict(name=name, father_name=father_name, permanent_address=permanent_address,
+                    temporary_address=temporary_address, meeting_purpose=meeting_purpose)
+        if same_address and not temporary_address:
+            data["temporary_address"] = permanent_address or self.fields.get("permanent_address")
+        result = self._record(data)
+        missing = [key for key in data if key not in self.fields]
+        if missing:
+            return result + " Next missing field: " + missing[0]
+        return "All five answers recorded. Thank the caller."
+
+    def _record(self, data):
         data = {key: value for key, value in data.items() if value}
         patch = validated(data)
         if patch:
@@ -75,7 +95,7 @@ class CallForm:
         async with httpx.AsyncClient(timeout=4) as client:
             while self.saved < self.revision:
                 version = self.revision
-                form = dict(self.fields, status="انکوائری")
+                form = dict(self.fields, status="آزمائشی فارم" if self.test_mode else "انکوائری")
                 booked = self.desk.booked
                 if booked and self.desk.booking_uid:
                     form.update(phone=booked.phone, status="بکنگ درج ہوئی",
