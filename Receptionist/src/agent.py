@@ -22,7 +22,7 @@ from livekit.agents import (Agent, AgentServer, AgentSession, JobProcess, RunCon
 from livekit.agents import llm as llm_mod
 from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.llm.tool_context import ToolError, ToolResult
-from livekit.plugins import ai_coustics, openai, silero
+from livekit.plugins import ai_coustics, deepgram, openai, silero
 
 from call_form import for_whatsapp
 from booking import BookingDesk, BookingRefused
@@ -302,6 +302,10 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
                 "address, preserving any numbers. Never infer it from a location question. "
                 "Do not announce saves or wait for booking. This tool never books a slot."
             )
+        if room_name.startswith("whatsapp-"):
+            prompt += ("\nSpeak calmly. Use short, complete sentences with natural punctuation. "
+                       "Ask one question per turn. Write spoken Urdu dates and times in words. "
+                       "Keep tool arguments and exact readbacks unchanged.")
         self._test_tools = tools.copy() if form and form.test_mode else None
         super().__init__(instructions=prompt, tools=tools)
         self.cal = calendar
@@ -418,8 +422,7 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
             yield item
 
     async def tts_node(self, text, model_settings):
-        # One Urdu voice speaks both languages; tell the TTS which language each reply is in so
-        # English replies get English pronunciation. The language rides on every text packet.
+        # Flux uses a separate voice per language. Website inference uses a language option.
         tts = getattr(self.session, "tts", None)
         head: list[str] = []
         lang = None
@@ -429,7 +432,10 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
             if lang:
                 break
         if lang and tts is not None and hasattr(tts, "update_options") and lang != self._tts_lang:
-            tts.update_options(language=lang)
+            if isinstance(tts, deepgram.TTSv2):
+                tts.update_options(model=WHATSAPP_VOICES[lang])
+            else:
+                tts.update_options(language=lang)
             self._tts_lang = lang
 
         async def replay():
@@ -549,14 +555,21 @@ def _turn_handling() -> TurnHandlingOptions:
 DEFAULT_VOICE = "66d882f5-3076-4b4c-a30f-e1db8b01ed6b"
 
 
-def _build_stt():
+WHATSAPP_VOICES = {"ur": "flux-usman-ur", "en": "flux-cliff-en"}
+
+
+def _build_stt(*, whatsapp=False):
+    if whatsapp:
+        return deepgram.STT(model="nova-3", language="multi", mip_opt_out=True)
     # nova-3 "multi": English transcribed exactly (digits too); Urdu comes back in Hindi script,
     # which the LLM reads as Urdu. nova-3 "ur" garbled English speech in testing.
     return inference.STT(model=os.environ.get("STT_INFERENCE_MODEL", "deepgram/nova-3"),
                          language=os.environ.get("STT_INFERENCE_LANGUAGE", "multi"))
 
 
-def _build_tts():
+def _build_tts(*, whatsapp=False):
+    if whatsapp:
+        return deepgram.TTSv2(model=WHATSAPP_VOICES["ur"], speed=0.90, mip_opt_out=True)
     return inference.TTS(model=os.environ.get("TTS_INFERENCE_MODEL", "cartesia/sonic-3.6"),
                          voice=os.environ.get("TTS_VOICE", DEFAULT_VOICE), language="ur")
 
@@ -594,17 +607,18 @@ async def my_agent(ctx: agents.JobContext):
     if nc is not None:
         audio_input.noise_cancellation = nc
 
+    whatsapp = ctx.job.room.name.startswith("whatsapp-")
     session = AgentSession(
-        stt=_build_stt(),
+        stt=_build_stt(whatsapp=whatsapp),
         llm=_build_llm(),
-        tts=_build_tts(),
+        tts=_build_tts(whatsapp=whatsapp),
         vad=ctx.proc.userdata["vad"],
         turn_handling=_turn_handling(),
         # Default 3.0s: the agent ignored the caller for the first 3s of every sentence (echo
         # warm-up). WhatsApp phones cancel echo themselves, so that only made the agent deaf: the
         # caller repeated themselves and got two answers back-to-back.
         aec_warmup_duration=float(os.environ.get("AEC_WARMUP", "0.5")),
-        min_consecutive_speech_delay=0.3,   # a breath between back-to-back replies
+        min_consecutive_speech_delay=0.55 if whatsapp else 0.3,   # a breath between back-to-back replies
         max_tool_steps=3,                   # bound tool loops per turn
     )
 
