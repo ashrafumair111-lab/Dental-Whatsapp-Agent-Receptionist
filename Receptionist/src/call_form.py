@@ -43,6 +43,8 @@ class CallForm:
         self.key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
         self.test_mode = os.getenv("WHATSAPP_TEST_FORM") == "on"
         self.fields = {}
+        self.confirmed_addresses = set()
+        self.pending_address = None
         self.task = None
         self.revision = 0
         self.saved = 0
@@ -63,14 +65,33 @@ class CallForm:
 
     async def update_test(self, name: str = "", father_name: str = "",
                           permanent_address: str = "", temporary_address: str = "",
-                          meeting_purpose: str = "", same_address: bool = False) -> str:
+                          meeting_purpose: str = "", same_address: bool = False,
+                          confirm_readback: bool = False) -> str:
         """Save supplied or corrected meeting answers in Urdu script, preserving numbers.
-        Set same_address only if the caller explicitly says both addresses are the same."""
+        Always include the entire address, including district and region.
+        Set same_address only if the caller explicitly says both addresses are the same.
+        Set confirm_readback only after the caller agrees to the last address read aloud."""
         data = dict(name=name, father_name=father_name, permanent_address=permanent_address,
                     temporary_address=temporary_address, meeting_purpose=meeting_purpose)
         if same_address and not temporary_address:
             data["temporary_address"] = permanent_address or self.fields.get("permanent_address")
+        labels = {"permanent_address": "مستقل", "temporary_address": "عارضی"}
+        previous = self.fields.copy()
         result = self._record(data)
+        if result.startswith("Invalid fields"):
+            return result + ". Ask for the unclear part again before moving on."
+        changed = {key for key in labels if previous.get(key) != self.fields.get(key)}
+        self.confirmed_addresses.difference_update(changed)
+        if confirm_readback and self.pending_address and self.pending_address not in changed:
+            self.confirmed_addresses.add(self.pending_address)
+        self.pending_address = None
+        for key, label in labels.items():
+            if key in self.fields and key not in self.confirmed_addresses:
+                self.pending_address = key
+                value = self.fields[key]
+                return (f"Read back the full {label} address now: {value}. "
+                        "Ask if correct and wait. On yes call update_call_form with "
+                        "confirm_readback=true. On correction submit the complete revised address.")
         missing = [key for key in data if key not in self.fields]
         if missing:
             return result + " Next missing field: " + missing[0]
