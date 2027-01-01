@@ -306,7 +306,13 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
             )
         whatsapp = room_name.startswith("whatsapp-")
         if whatsapp:
-            prompt += ("\nGreet warmly. If the caller is worried or in pain, briefly acknowledge it gently. "
+            prompt += ("\nGreet warmly. On hearing pain or fear, acknowledge it in your first few words. "
+                       "Do not echo the complaint or jump straight back to a choice of dates. "
+                       "If clear, offer practical help in the same turn, e.g. 'افسوس ہے آپ کو تکلیف ہو رہی ہے۔ کیا میں سب سے قریبی خالی وقت دیکھوں؟' "
+                       "If they already asked for the earliest slot, check it instead of asking again. "
+                       "If symptoms were unclear, ask gently e.g. 'معاف کیجیے، کیا آپ کہہ رہے ہیں کہ دانت میں درد ہے؟' "
+                       "Do not assume pain, diagnose, promise a slot, or repeat sympathy every turn. "
+                       "Return to the unfinished booking once the concern is addressed. "
                        "Stay calm for intake. Sound pleased on confirmed bookings only. Never output tone tags. "
                        "Use one short sentence when possible. Avoid fillers, ellipses and unnecessary commas. "
                        "Ask one question per turn. Write spoken Urdu dates and times in words. "
@@ -419,6 +425,10 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
         # older caller lines and the code-owned booking state ride along as one short note.
         if self._delivery is not None:
             self._delivery = turn_delivery(chat_ctx.items)
+            # Prepare the socket while waiting for the LLM. No audio is sent here.
+            voice = self.session.tts
+            if isinstance(voice, WhatsAppFlux):
+                voice.prepare(self._tts_lang, self._delivery)
         chat_ctx = trim_history(chat_ctx, MAX_HISTORY_TURNS, self.desk.facts())
         if self._test_tools is not None:
             tools = self._test_tools
@@ -434,14 +444,24 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
         tts = getattr(self.session, "tts", None)
         head: list[str] = []
         lang = None
+        level = self._delivery or 0
         async for chunk in text:
             head.append(chunk)
-            lang = reply_language("".join(head))
+            opening = "".join(head)
+            lang = reply_language(opening)
+            if isinstance(tts, WhatsAppFlux) and level == 0:
+                # Inspect only plausible empathy prefixes, even across split tokens.
+                # Never wait for a whole sentence on ordinary replies.
+                lead = opening.strip().lower()
+                if any(lead.startswith(p) for p in _CARING_OPENINGS):
+                    level = -2
+                elif len(lead) < 22 and any(p.startswith(lead) for p in _CARING_OPENINGS):
+                    continue
             if lang:
                 break
         if isinstance(tts, WhatsAppFlux):
             self._tts_lang = lang or self._tts_lang
-            tts.select_delivery(self._tts_lang, self._delivery or 0)
+            tts.select_delivery(self._tts_lang, level)
         elif lang and hasattr(tts, "update_options") and lang != self._tts_lang:
             tts.update_options(language=lang)
             self._tts_lang = lang
@@ -554,12 +574,14 @@ def _turn_handling(*, whatsapp=False) -> TurnHandlingOptions:
             "resume_false_interruption": True,
         },
     )
-    # Preemptive generation starts an LLM request on every final transcript, and again whenever the
-    # transcript changes: up to 2x the requests. Off by default to save credits and Groq quota.
-    on = os.environ.get("PREEMPTIVE_GENERATION", "off").lower() in ("on", "1", "true")
+    # Overlap one speculative text draft with the end-of-turn wait. Keep
+    # audio and tool execution behind LiveKit's turn scheduling boundary.
+    key = "WHATSAPP_PREEMPTIVE_GENERATION" if whatsapp else "PREEMPTIVE_GENERATION"
+    on = os.getenv(key, "on" if whatsapp else "off").lower() in ("on", "1", "true")
     return TurnHandlingOptions(
         **kwargs,
-        preemptive_generation={"enabled": on, "preemptive_tts": False, "max_speech_duration": 10.0},
+        preemptive_generation={"enabled": on, "preemptive_tts": False,
+                               "max_retries": 1 if whatsapp else 3, "max_speech_duration": 10.0},
     )
 
 
@@ -619,7 +641,13 @@ class WhatsAppFlux(deepgram.TTSv2):
         self.default_only = False
         super().__init__(model=WHATSAPP_VOICES["ur"], speed=1.0, mip_opt_out=True)
 
-    def select_delivery(self, language, level):
+    def prepare(self, language, level):
+        level = 0 if self.default_only else level
+        if (WHATSAPP_VOICES[language], level) != (self.model, self.level):
+            self.select_delivery(language, level, preparing=True)
+            self.prewarm()
+
+    def select_delivery(self, language, level, *, preparing=False):
         model = WHATSAPP_VOICES[language]
         level = 0 if self.default_only else level
         if (model, level) != (self.model, self.level):
@@ -627,7 +655,8 @@ class WhatsAppFlux(deepgram.TTSv2):
             # Reapplying the model retires old sockets even for a tone-only
             # change. Checked-out sockets finish before the pool closes them.
             self.update_options(model=model)
-        logger.info("WhatsApp Flux model=%s expressivity=%d", model, level)
+        if not preparing:
+            logger.info("WhatsApp Flux model=%s expressivity=%d", model, level)
 
     async def _connect_ws(self, timeout):
         if self.default_only or not self.level:
@@ -643,10 +672,16 @@ class WhatsAppFlux(deepgram.TTSv2):
             if exc.status not in (400, 422):
                 raise
             self.default_only = True
+            self.level = 0
             logger.warning("Flux rejected voice controls, using default delivery for this call")
             return await super()._connect_ws(timeout)
 
 
+_CARING_OPENINGS = ("افسوس", "مجھے افسوس", "یہ سن کر", "اوہ", "معاف کیجیے",
+                    "تکلیف", "اللہ شفا", "i'm sorry", "i’m sorry", "i am sorry", "sorry to hear")
+_DENTAL_DISCOMFORT = re.compile(
+    r"(?:دانت|داڑھ|مسوڑ|दां?त|दाँत|दाढ़|मसू|daant|dant|tooth|teeth).{0,24}"
+    r"(?:دکھ|ٹیس|حساسیت|दुख|टीस|झनझन|बहुत दर|भूतदाद|duk[h]?|sensitive|throbbing)", re.I)
 _DISTRESS = re.compile(
     r"درد|تکلیف|سوجن|خون|گھبرا|پریشان|ڈر لگ|خوف|دکھ رہا|"
     r"दर्द|तकलीफ|तकलीफ़|सूजन|खून|घबरा|परेशान|डर लग|"
@@ -659,7 +694,9 @@ def caller_delivery(text):
     # Ignore simple negations without suppressing a second sign of distress.
     text = re.sub(r"درد نہیں|दर्द नहीं|\b(?:no pain|pain[- ]free|dard nah[iy]\w*)\b",
                   "", text, flags=re.I)
-    return -1 if _DISTRESS.search(text) else 0
+    if _DISTRESS.search(text) or _DENTAL_DISCOMFORT.search(text):
+        return -2
+    return 0
 
 
 def turn_delivery(items):
