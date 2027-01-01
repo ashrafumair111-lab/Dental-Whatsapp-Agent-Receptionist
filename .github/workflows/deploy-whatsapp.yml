@@ -1,8 +1,5 @@
 name: Deploy WhatsApp voice agent
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/deploy-whatsapp.yml']
   workflow_dispatch:
     inputs:
       test_form:
@@ -19,7 +16,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.before == '004b84c4a4318380de25e545744f7cb8f135dd6d')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
