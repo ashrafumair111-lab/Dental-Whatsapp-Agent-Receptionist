@@ -16,8 +16,9 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 import aiohttp
+import numpy as np
 from dotenv import load_dotenv
-from livekit import agents
+from livekit import agents, rtc
 from livekit.agents import (Agent, AgentServer, AgentSession, JobProcess, RunContext, TurnHandlingOptions,
                             function_tool, inference, room_io)
 from livekit.agents import llm as llm_mod
@@ -306,7 +307,8 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
         whatsapp = room_name.startswith("whatsapp-")
         if whatsapp:
             prompt += ("\nGreet warmly. If the caller is worried or in pain, briefly acknowledge it gently. "
-                       "Stay calm for intake. Sound pleased on confirmed bookings only. Never output tone tags. Use short, complete sentences with natural punctuation. "
+                       "Stay calm for intake. Sound pleased on confirmed bookings only. Never output tone tags. "
+                       "Use one short sentence when possible. Avoid fillers, ellipses and unnecessary commas. "
                        "Ask one question per turn. Write spoken Urdu dates and times in words. "
                        "Keep tool arguments and exact readbacks unchanged.")
         self._test_tools = tools.copy() if form and form.test_mode else None
@@ -450,7 +452,10 @@ Do not ask for booking details, use calendar tools, or announce internal saves."
             async for c in text:
                 yield c
 
+        breath_filter = _SoftBreathFilter() if isinstance(tts, WhatsAppFlux) else None
         async for frame in Agent.default.tts_node(self, replay(), model_settings):
+            if breath_filter is not None:
+                frame = breath_filter.process(frame)
             yield frame
 
     # ----------------------------- lifecycle ------------------------------ #
@@ -531,12 +536,12 @@ def _prewarm(proc: JobProcess) -> None:
     )
 
 
-def _turn_handling() -> TurnHandlingOptions:
+def _turn_handling(*, whatsapp=False) -> TurnHandlingOptions:
     kwargs = dict(
         turn_detection="vad",
         # min_delay 1.0: callers pause mid phone number ("zero three... one four"); 0.8 cut them off.
-        # Dynamic mode still learns longer pauses per caller, capped at 3.0s.
-        endpointing={"mode": "dynamic", "min_delay": 1.0, "max_delay": 3.0},
+        # Dynamic mode still learns longer pauses per caller, with a shorter cap on WhatsApp.
+        endpointing={"mode": "dynamic", "min_delay": 1.0, "max_delay": 1.6 if whatsapp else 3.0},
         interruption={
             "enabled": True,
             "mode": "adaptive",
@@ -566,13 +571,53 @@ DEFAULT_VOICE = "66d882f5-3076-4b4c-a30f-e1db8b01ed6b"
 WHATSAPP_VOICES = {"ur": "flux-usman-ur", "en": "flux-cliff-en"}
 
 
+class _SoftBreathFilter:
+    """Attenuate sustained quiet air between words, without buffering or cutting frames."""
+    def __init__(self):
+        self.reference = 0.0
+        self.quiet = 0.0
+        self.gain = 1.0
+
+    def process(self, frame):
+        if frame.num_channels != 1:
+            return frame
+        pcm = np.frombuffer(frame.data, dtype=np.int16).copy()
+        step = frame.sample_rate // 100
+        for offset in range(0, len(pcm), step):
+            block = pcm[offset:offset + step].astype(np.float32)
+            seconds = len(block) / frame.sample_rate
+            rms = float(np.sqrt(np.mean(block * block)))
+            self.reference = max(rms, self.reference * (1 - seconds / 1.5))
+            ceiling = min(650.0, self.reference * 0.10)
+            # Hold through brief consonants. Preserve periodic vowels and sharp
+            # sibilants. Restore speech within one short block.
+            self.quiet = self.quiet + seconds if rms < ceiling else 0.0
+            target = 1.0
+            if self.quiet > 0.065 and len(block) > 1:
+                signs = np.signbit(block)
+                crossings = np.mean(signs[1:] != signs[:-1]) * frame.sample_rate
+                if rms < ceiling * 0.24 or 1300 < crossings < 8200:
+                    target = 0.25
+            if self.gain != target:
+                end = max(target, self.gain - seconds * 20) if target < self.gain else target
+                ramp = min(len(block), frame.sample_rate // 1000) if end > self.gain else len(block)
+                block[:ramp] *= np.linspace(self.gain, end, ramp, dtype=np.float32)
+                self.gain = end
+            elif target == 1.0:
+                continue
+            else:
+                block *= target
+            pcm[offset:offset + len(block)] = block
+        return rtc.AudioFrame(pcm.tobytes(), frame.sample_rate, 1, frame.samples_per_channel, userdata=frame.userdata)
+
+
 # Flux 1.8.11 exposes speed but not expressivity. This adapter only affects the
 # streaming WhatsApp path. LiveKit still owns framing, cancellation and pooling.
 class WhatsAppFlux(deepgram.TTSv2):
     def __init__(self):
         self.level = 1  # warm welcome, including the test form
         self.default_only = False
-        super().__init__(model=WHATSAPP_VOICES["ur"], speed=0.90, mip_opt_out=True)
+        super().__init__(model=WHATSAPP_VOICES["ur"], speed=1.0, mip_opt_out=True)
 
     def select_delivery(self, language, level):
         model = WHATSAPP_VOICES[language]
@@ -685,12 +730,12 @@ async def my_agent(ctx: agents.JobContext):
         llm=_build_llm(),
         tts=_build_tts(whatsapp=whatsapp),
         vad=ctx.proc.userdata["vad"],
-        turn_handling=_turn_handling(),
+        turn_handling=_turn_handling(whatsapp=whatsapp),
         # Default 3.0s: the agent ignored the caller for the first 3s of every sentence (echo
         # warm-up). WhatsApp phones cancel echo themselves, so that only made the agent deaf: the
         # caller repeated themselves and got two answers back-to-back.
         aec_warmup_duration=float(os.environ.get("AEC_WARMUP", "0.5")),
-        min_consecutive_speech_delay=0.55 if whatsapp else 0.3,   # a breath between back-to-back replies
+        min_consecutive_speech_delay=0.3,
         max_tool_steps=3,                   # bound tool loops per turn
     )
 
